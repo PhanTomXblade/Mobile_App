@@ -1,0 +1,78 @@
+{
+    "valid":  [
+                  {
+                      "value":  {
+                                    "byte_length":  8192,
+                                    "destination_id":  "r2",
+                                    "sealed_version":  "v9",
+                                    "device_id":  "d1",
+                                    "sha256":  "abababababababababababababababababababababababababababababababab",
+                                    "upload_id":  "u42",
+                                    "algorithm":  "sha256"
+                                },
+                      "name":  "8 KiB"
+                  },
+                  {
+                      "value":  {
+                                    "byte_length":  4294967296,
+                                    "destination_id":  "r2",
+                                    "sealed_version":  "v9",
+                                    "device_id":  "d1",
+                                    "sha256":  "abababababababababababababababababababababababababababababababab",
+                                    "upload_id":  "u42",
+                                    "algorithm":  "sha256"
+                                },
+                      "name":  "4 GiB"
+                  }
+              ],
+    "schema":  "digestResponse",
+    "invalid":  [
+                    {
+                        "value":  {
+                                      "byte_length":  8192,
+                                      "destination_id":  "r2",
+                                      "sealed_version":  "v9",
+                                      "device_id":  "d1",
+                                      "sha256":  "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB",
+                                      "upload_id":  "u42",
+                                      "algorithm":  "sha256"
+                                  },
+                        "name":  "uppercase digest"
+                    },
+                    {
+                        "value":  {
+                                      "byte_length":  8192,
+                                      "destination_id":  "r2",
+                                      "sealed_version":  "v9",
+                                      "device_id":  "d1",
+                                      "sha256":  "abcd",
+                                      "upload_id":  "u42",
+                                      "algorithm":  "sha256"
+                                  },
+                        "name":  "short digest"
+                    },
+                    {
+                        "value":  {
+                                      "byte_length":  8192,
+                                      "destination_id":  "r2",
+                                      "sealed_version":  "v9",
+                                      "device_id":  "d1",
+                                      "sha256":  "abababababababababababababababababababababababababababababababab",
+                                      "upload_id":  "u42",
+                                      "algorithm":  "md5"
+                                  },
+                        "name":  "wrong algorithm"
+                    },
+                    {
+                        "value":  {
+                                      "byte_length":  8192,
+                                      "destination_id":  "r2",
+                                      "device_id":  "d1",
+                                      "sha256":  "abababababababababababababababababababababababababababababababab",
+                                      "upload_id":  "u42",
+                                      "algorithm":  "sha256"
+                                  },
+                        "name":  "missing sealed_version"
+                    }
+                ]
+}

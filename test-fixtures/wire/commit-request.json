@@ -1,0 +1,60 @@
+{
+    "valid":  [
+                  {
+                      "value":  {
+                                    "source_sha256":  "abababababababababababababababababababababababababababababababab",
+                                    "byte_length":  8192,
+                                    "sealed_version":  "v9",
+                                    "destination_id":  "r2"
+                                },
+                      "name":  "basic"
+                  },
+                  {
+                      "value":  {
+                                    "source_sha256":  "abababababababababababababababababababababababababababababababab",
+                                    "byte_length":  4294967296,
+                                    "sealed_version":  "v9",
+                                    "destination_id":  "r2"
+                                },
+                      "name":  "4 GiB"
+                  }
+              ],
+    "schema":  "commitRequest",
+    "invalid":  [
+                    {
+                        "value":  {
+                                      "source_sha256":  "zz",
+                                      "byte_length":  8192,
+                                      "sealed_version":  "v9",
+                                      "destination_id":  "r2"
+                                  },
+                        "name":  "invalid digest"
+                    },
+                    {
+                        "value":  {
+                                      "source_sha256":  "abababababababababababababababababababababababababababababababab",
+                                      "sealed_version":  "v9",
+                                      "destination_id":  "r2"
+                                  },
+                        "name":  "missing length"
+                    },
+                    {
+                        "value":  {
+                                      "source_sha256":  "abababababababababababababababababababababababababababababababab",
+                                      "byte_length":  1.5,
+                                      "sealed_version":  "v9",
+                                      "destination_id":  "r2"
+                                  },
+                        "name":  "fractional length"
+                    },
+                    {
+                        "value":  {
+                                      "source_sha256":  "abababababababababababababababababababababababababababababababab",
+                                      "byte_length":  9007199254740993,
+                                      "sealed_version":  "v9",
+                                      "destination_id":  "r2"
+                                  },
+                        "name":  "beyond 2^53"
+                    }
+                ]
+}

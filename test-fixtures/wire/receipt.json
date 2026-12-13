@@ -1,0 +1,78 @@
+{
+    "valid":  [
+                  {
+                      "value":  {
+                                    "sha256":  "abababababababababababababababababababababababababababababababab",
+                                    "verification_method":  "pc_sha256_v1",
+                                    "file_version":  "w8",
+                                    "device_id":  "d1",
+                                    "published_at":  "2026-12-12T02:00:00Z",
+                                    "byte_length":  8192,
+                                    "upload_id":  "u42",
+                                    "relative_path":  "Photos/2026/12/12/IMG_0001.jpg",
+                                    "receipt_id":  "f31",
+                                    "destination_id":  "r2",
+                                    "state":  "COMMITTED",
+                                    "operation_id":  "op17",
+                                    "sealed_version":  "v9"
+                                },
+                      "name":  "committed"
+                  }
+              ],
+    "schema":  "receipt",
+    "invalid":  [
+                    {
+                        "value":  {
+                                      "sha256":  "abababababababababababababababababababababababababababababababab",
+                                      "verification_method":  "readback",
+                                      "file_version":  "w8",
+                                      "device_id":  "d1",
+                                      "published_at":  "2026-12-12T02:00:00Z",
+                                      "byte_length":  8192,
+                                      "upload_id":  "u42",
+                                      "relative_path":  "a.jpg",
+                                      "receipt_id":  "f31",
+                                      "destination_id":  "r2",
+                                      "state":  "COMMITTED",
+                                      "operation_id":  "op17",
+                                      "sealed_version":  "v9"
+                                  },
+                        "name":  "legacy method"
+                    },
+                    {
+                        "value":  {
+                                      "sha256":  "abababababababababababababababababababababababababababababababab",
+                                      "verification_method":  "pc_sha256_v1",
+                                      "file_version":  "w8",
+                                      "device_id":  "d1",
+                                      "published_at":  "2026-12-12T02:00:00Z",
+                                      "byte_length":  8192,
+                                      "upload_id":  "u42",
+                                      "relative_path":  "a.jpg",
+                                      "receipt_id":  "f31",
+                                      "destination_id":  "r2",
+                                      "state":  "PREPARED",
+                                      "operation_id":  "op17",
+                                      "sealed_version":  "v9"
+                                  },
+                        "name":  "not committed"
+                    },
+                    {
+                        "value":  {
+                                      "published_at":  "2026-12-12T02:00:00Z",
+                                      "byte_length":  8192,
+                                      "device_id":  "d1",
+                                      "upload_id":  "u42",
+                                      "relative_path":  "a.jpg",
+                                      "state":  "COMMITTED",
+                                      "verification_method":  "pc_sha256_v1",
+                                      "file_version":  "w8",
+                                      "sha256":  "abababababababababababababababababababababababababababababababab",
+                                      "destination_id":  "r2",
+                                      "sealed_version":  "v9",
+                                      "receipt_id":  "f31"
+                                  },
+                        "name":  "missing operation_id"
+                    }
+                ]
+}

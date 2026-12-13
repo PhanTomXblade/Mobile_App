@@ -1,0 +1,68 @@
+{
+    "valid":  [
+                  {
+                      "value":  {
+                                    "upload_length":  4294967296,
+                                    "state":  "RECEIVING",
+                                    "destination_id":  "r1",
+                                    "durable_offset":  1048576,
+                                    "upload_id":  "u1"
+                                },
+                      "name":  "receiving"
+                  },
+                  {
+                      "value":  {
+                                    "state":  "HASH_READY",
+                                    "upload_length":  4294967296,
+                                    "sealed_version":  "v1",
+                                    "destination_id":  "r1",
+                                    "durable_offset":  4294967296,
+                                    "upload_id":  "u1"
+                                },
+                      "name":  "hash ready 4GiB"
+                  }
+              ],
+    "schema":  "uploadStatus",
+    "invalid":  [
+                    {
+                        "value":  {
+                                      "upload_length":  10,
+                                      "state":  "RECEIVING",
+                                      "destination_id":  "r1",
+                                      "durable_offset":  11,
+                                      "upload_id":  "u1"
+                                  },
+                        "name":  "offset beyond length"
+                    },
+                    {
+                        "value":  {
+                                      "upload_length":  10,
+                                      "state":  "BACKED_UP",
+                                      "destination_id":  "r1",
+                                      "durable_offset":  1,
+                                      "upload_id":  "u1"
+                                  },
+                        "name":  "unknown state"
+                    },
+                    {
+                        "value":  {
+                                      "upload_length":  -1,
+                                      "state":  "RECEIVING",
+                                      "destination_id":  "r1",
+                                      "durable_offset":  0,
+                                      "upload_id":  "u1"
+                                  },
+                        "name":  "negative length"
+                    },
+                    {
+                        "value":  {
+                                      "upload_length":  "10",
+                                      "state":  "RECEIVING",
+                                      "destination_id":  "r1",
+                                      "durable_offset":  0,
+                                      "upload_id":  "u1"
+                                  },
+                        "name":  "length as string"
+                    }
+                ]
+}

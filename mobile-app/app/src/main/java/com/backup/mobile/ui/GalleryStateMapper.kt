@@ -1,0 +1,474 @@
+package com.backup.mobile.ui
+
+import com.backup.mobile.data.GalleryItem
+import com.backup.mobile.data.HistoryEntity
+import com.backup.mobile.data.QueueItemEntity
+import com.backup.mobile.domain.Phase
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+/** Semantic state role mapped onto [com.backup.mobile.ui.theme.LocalBackupColors]. */
+enum class SemanticTone {
+    NEUTRAL,
+    WAITING,
+    TRANSFERRING,
+    VERIFIED,
+    FAILED,
+}
+
+/** High-level cloud sync state shown in the Home gallery top bar & status card. */
+enum class CloudBannerState {
+    ALL_BACKED_UP,
+    UPLOADING,
+    VERIFYING,
+    COMMITTING,
+    PAUSED,
+    OFFLINE,
+    NEEDS_ATTENTION,
+    PENDING_BACKUP,
+    EMPTY,
+}
+
+/** Gallery filter tabs/chips shown below the cloud header. */
+sealed interface GalleryFilter {
+    val label: String
+
+    data object All : GalleryFilter {
+        override val label = "All"
+    }
+    data object NotBackedUp : GalleryFilter {
+        override val label = "On device"
+    }
+    data object BackedUp : GalleryFilter {
+        override val label = "Backed up"
+    }
+    data object Videos : GalleryFilter {
+        override val label = "Videos"
+    }
+    data class Album(val bucketName: String) : GalleryFilter {
+        override val label: String get() = bucketName
+    }
+}
+
+/** One gallery item combined with its authoritative Room-backed cloud status. */
+data class GalleryTileState(
+    val item: GalleryItem,
+    val queueRow: QueueItemEntity?,
+    val phase: Phase?,
+    val uploadFraction: Float,
+    val uploadPercent: Int,
+    val statusLabel: String,
+    val tone: SemanticTone,
+) {
+    val isBackedUp: Boolean get() = phase?.isBackedUp == true
+    val isActive: Boolean get() = phase?.isActive == true
+    val isQueuedOrPaused: Boolean get() = phase == Phase.QUEUED || phase == Phase.PAUSED || phase == Phase.WAITING_FOR_PC
+    val isFailed: Boolean get() = phase == Phase.FAILED
+    val canBackUp: Boolean get() = phase == null || phase == Phase.FAILED || phase == Phase.CANCELLED
+}
+
+data class GalleryDateSection(
+    val key: String,
+    val title: String,
+    val items: List<GalleryTileState>,
+) {
+    val unbackedCount: Int get() = items.count { it.canBackUp }
+}
+
+data class CloudSummary(
+    val state: CloudBannerState,
+    val title: String,
+    val subtitle: String,
+    val progress: Float?,
+    val backedUpCount: Int,
+    val totalGalleryCount: Int,
+    val remainingCount: Int,
+    val activeCount: Int,
+    val pausedCount: Int,
+    val failedCount: Int,
+    val waitingOfflineCount: Int,
+    val tone: SemanticTone,
+)
+
+/** Backup scope matching spec Step 5 & Settings screen. */
+enum class BackupScope(val label: String) {
+    FULL_GALLERY("Full gallery"),
+    NEW_ONLY("New items only"),
+}
+
+object GalleryStateMapper {
+    fun semanticToneFor(phase: Phase?): SemanticTone = when (phase) {
+        null, Phase.CANCELLED -> SemanticTone.NEUTRAL
+        Phase.QUEUED, Phase.PAUSED, Phase.WAITING_FOR_PC -> SemanticTone.WAITING
+        Phase.UPLOADING, Phase.CHECKING_SAVED_FILE, Phase.COMMITTING -> SemanticTone.TRANSFERRING
+        Phase.SAVED, Phase.ALREADY_BACKED_UP -> SemanticTone.VERIFIED
+        Phase.FAILED -> SemanticTone.FAILED
+    }
+
+    /**
+     * Produces user-facing copy that strictly qualifies 100% as upload progress until
+     * a durable PC receipt arrives (backup-screen-review rule 2).
+     */
+    fun qualifiedStatusLabel(phase: Phase?, uploadPercent: Int, blockReason: String?): String = when (phase) {
+        null -> "Not backed up"
+        Phase.QUEUED -> "Queued for backup"
+        Phase.UPLOADING -> if (uploadPercent >= 100) {
+            "100% uploaded — waiting to verify"
+        } else {
+            "Uploading • $uploadPercent%"
+        }
+        Phase.CHECKING_SAVED_FILE -> blockReason ?: "100% uploaded — checking saved file on PC"
+        Phase.COMMITTING -> blockReason ?: "Saving & awaiting receipt"
+        Phase.SAVED -> "Backed up"
+        Phase.ALREADY_BACKED_UP -> "Already backed up"
+        Phase.PAUSED -> if (uploadPercent > 0) "Paused at $uploadPercent% uploaded" else "Paused"
+        Phase.WAITING_FOR_PC -> blockReason ?: "Waiting for PC"
+        Phase.FAILED -> blockReason ?: "Needs attention"
+        Phase.CANCELLED -> "Cancelled"
+    }
+
+    fun uploadFraction(row: QueueItemEntity?): Float {
+        if (row == null) return 0f
+        val phase = Phase.valueOf(row.phase)
+        return when (phase) {
+            Phase.SAVED, Phase.ALREADY_BACKED_UP, Phase.CHECKING_SAVED_FILE, Phase.COMMITTING -> 1f
+            Phase.UPLOADING, Phase.PAUSED, Phase.WAITING_FOR_PC -> {
+                if (row.sizeBytes <= 0L) 0f
+                else (row.offsetHint.toFloat() / row.sizeBytes.toFloat()).coerceIn(0f, 1f)
+            }
+            else -> 0f
+        }
+    }
+
+    fun mapTiles(
+        gallery: List<GalleryItem>,
+        queue: List<QueueItemEntity>,
+    ): List<GalleryTileState> {
+        // Index queue rows by mediaId+sourceVersion first, falling back to latest row for mediaId.
+        val byExactKey = HashMap<String, QueueItemEntity>(queue.size)
+        val byMediaId = HashMap<String, QueueItemEntity>(queue.size)
+        for (row in queue) {
+            byExactKey["${row.mediaId}|${row.sourceVersion}"] = row
+            val existing = byMediaId[row.mediaId]
+            if (existing == null || row.updatedAt >= existing.updatedAt) {
+                byMediaId[row.mediaId] = row
+            }
+        }
+        return gallery.map { item ->
+            val row = byExactKey["${item.mediaId}|${item.sourceVersion}"] ?: byMediaId[item.mediaId]
+            val phase = row?.let { runCatching { Phase.valueOf(it.phase) }.getOrNull() }
+            val frac = uploadFraction(row)
+            val pct = (frac * 100f).toInt().coerceIn(0, 100)
+            GalleryTileState(
+                item = item,
+                queueRow = row,
+                phase = phase,
+                uploadFraction = frac,
+                uploadPercent = pct,
+                statusLabel = qualifiedStatusLabel(phase, pct, row?.blockReason),
+                tone = semanticToneFor(phase),
+            )
+        }
+    }
+
+    fun applyFilter(tiles: List<GalleryTileState>, filter: GalleryFilter): List<GalleryTileState> = when (filter) {
+        GalleryFilter.All -> tiles
+        GalleryFilter.NotBackedUp -> tiles.filter { !it.isBackedUp }
+        GalleryFilter.BackedUp -> tiles.filter { it.isBackedUp }
+        GalleryFilter.Videos -> tiles.filter { it.item.isVideo }
+        is GalleryFilter.Album -> tiles.filter { it.item.bucketName == filter.bucketName }
+    }
+
+    fun buildFilters(tiles: List<GalleryTileState>): List<GalleryFilter> {
+        val base = mutableListOf<GalleryFilter>(
+            GalleryFilter.All,
+            GalleryFilter.NotBackedUp,
+            GalleryFilter.BackedUp,
+        )
+        if (tiles.any { it.item.isVideo }) {
+            base += GalleryFilter.Videos
+        }
+        val albums = tiles
+            .groupingBy { it.item.bucketName }
+            .eachCount()
+            .entries
+            .sortedByDescending { it.value }
+            .take(5)
+            .map { GalleryFilter.Album(it.key) }
+        base += albums
+        return base
+    }
+
+    fun groupByDate(
+        tiles: List<GalleryTileState>,
+        nowMillis: Long = System.currentTimeMillis(),
+        locale: Locale = Locale.getDefault(),
+    ): List<GalleryDateSection> {
+        if (tiles.isEmpty()) return emptyList()
+        val dayKeyFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val sameYearFmt = SimpleDateFormat("EEE, MMM d", locale)
+        val otherYearFmt = SimpleDateFormat("MMM d, yyyy", locale)
+
+        val nowCal = Calendar.getInstance().apply { timeInMillis = nowMillis }
+        val todayKey = dayKeyFmt.format(nowCal.time)
+        val yesterdayCal = (nowCal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
+        val yesterdayKey = dayKeyFmt.format(yesterdayCal.time)
+        val currentYear = nowCal.get(Calendar.YEAR)
+
+        val grouped = LinkedHashMap<String, MutableList<GalleryTileState>>()
+        val titles = HashMap<String, String>()
+        for (tile in tiles) {
+            val d = Date(tile.item.dateTakenMillis)
+            val key = dayKeyFmt.format(d)
+            grouped.getOrPut(key) { mutableListOf() }.add(tile)
+            if (key !in titles) {
+                titles[key] = when (key) {
+                    todayKey -> "Today"
+                    yesterdayKey -> "Yesterday"
+                    else -> {
+                        val itemCal = Calendar.getInstance().apply { timeInMillis = tile.item.dateTakenMillis }
+                        if (itemCal.get(Calendar.YEAR) == currentYear) sameYearFmt.format(d)
+                        else otherYearFmt.format(d)
+                    }
+                }
+            }
+        }
+        return grouped.map { (k, list) ->
+            GalleryDateSection(key = k, title = titles[k] ?: k, items = list)
+        }
+    }
+
+    fun summarizeCloud(
+        tiles: List<GalleryTileState>,
+        queue: List<QueueItemEntity>,
+        history: List<HistoryEntity>,
+        pcOnline: Boolean,
+        autoBackupEnabled: Boolean,
+        destinationLabel: String = "Home PC",
+    ): CloudSummary {
+        val phases = queue.mapNotNull { row ->
+            runCatching { Phase.valueOf(row.phase) }.getOrNull()?.let { row to it }
+        }
+        val activeRows = phases.filter { it.second.isActive }
+        val queuedRows = phases.filter { it.second == Phase.QUEUED }
+        val pausedRows = phases.filter { it.second == Phase.PAUSED }
+        val offlineRows = phases.filter { it.second == Phase.WAITING_FOR_PC }
+        val failedRows = phases.filter { it.second == Phase.FAILED }
+
+        val backedUpGalleryCount = tiles.count { it.isBackedUp }
+        val totalGalleryCount = tiles.size
+        val unbackedGalleryCount = tiles.count { !it.isBackedUp }
+        val remainingQueueCount = activeRows.size + queuedRows.size + pausedRows.size + offlineRows.size
+
+        if (activeRows.isNotEmpty()) {
+            val primary = activeRows.first()
+            val primaryPhase = primary.second
+            val avgProgress = activeRows
+                .map { uploadFraction(it.first) }
+                .average()
+                .toFloat()
+                .coerceIn(0f, 1f)
+            val pct = (avgProgress * 100f).toInt()
+            val inFlightCount = activeRows.size + queuedRows.size
+
+            return when (primaryPhase) {
+                Phase.CHECKING_SAVED_FILE -> CloudSummary(
+                    state = CloudBannerState.VERIFYING,
+                    title = "Checking saved file on $destinationLabel",
+                    subtitle = "${primary.first.displayName} • 100% uploaded, verifying checksum",
+                    progress = null,
+                    backedUpCount = backedUpGalleryCount,
+                    totalGalleryCount = totalGalleryCount,
+                    remainingCount = inFlightCount,
+                    activeCount = activeRows.size,
+                    pausedCount = pausedRows.size,
+                    failedCount = failedRows.size,
+                    waitingOfflineCount = offlineRows.size,
+                    tone = SemanticTone.TRANSFERRING,
+                )
+                Phase.COMMITTING -> CloudSummary(
+                    state = CloudBannerState.COMMITTING,
+                    title = "Saving to $destinationLabel",
+                    subtitle = "${primary.first.displayName} • Awaiting verified receipt",
+                    progress = null,
+                    backedUpCount = backedUpGalleryCount,
+                    totalGalleryCount = totalGalleryCount,
+                    remainingCount = inFlightCount,
+                    activeCount = activeRows.size,
+                    pausedCount = pausedRows.size,
+                    failedCount = failedRows.size,
+                    waitingOfflineCount = offlineRows.size,
+                    tone = SemanticTone.TRANSFERRING,
+                )
+                else -> CloudSummary(
+                    state = CloudBannerState.UPLOADING,
+                    title = "Backing up $inFlightCount ${if (inFlightCount == 1) "item" else "items"}",
+                    subtitle = "${primary.first.displayName} • ${if (pct >= 100) "100% uploaded (verifying next)" else "$pct% uploaded"}",
+                    progress = avgProgress,
+                    backedUpCount = backedUpGalleryCount,
+                    totalGalleryCount = totalGalleryCount,
+                    remainingCount = inFlightCount,
+                    activeCount = activeRows.size,
+                    pausedCount = pausedRows.size,
+                    failedCount = failedRows.size,
+                    waitingOfflineCount = offlineRows.size,
+                    tone = SemanticTone.TRANSFERRING,
+                )
+            }
+        }
+
+        if (queuedRows.isNotEmpty()) {
+            return CloudSummary(
+                state = CloudBannerState.UPLOADING,
+                title = "Preparing ${queuedRows.size} ${if (queuedRows.size == 1) "item" else "items"}",
+                subtitle = "Connecting to $destinationLabel…",
+                progress = null,
+                backedUpCount = backedUpGalleryCount,
+                totalGalleryCount = totalGalleryCount,
+                remainingCount = queuedRows.size,
+                activeCount = 0,
+                pausedCount = pausedRows.size,
+                failedCount = failedRows.size,
+                waitingOfflineCount = offlineRows.size,
+                tone = SemanticTone.TRANSFERRING,
+            )
+        }
+
+        if (!pcOnline || offlineRows.isNotEmpty()) {
+            val waiting = maxOf(offlineRows.size, unbackedGalleryCount)
+            return CloudSummary(
+                state = CloudBannerState.OFFLINE,
+                title = "Waiting for $destinationLabel",
+                subtitle = if (waiting > 0) {
+                    "$waiting ${if (waiting == 1) "item" else "items"} will resume automatically on Wi-Fi"
+                } else {
+                    "$destinationLabel is currently offline"
+                },
+                progress = null,
+                backedUpCount = backedUpGalleryCount,
+                totalGalleryCount = totalGalleryCount,
+                remainingCount = waiting,
+                activeCount = 0,
+                pausedCount = pausedRows.size,
+                failedCount = failedRows.size,
+                waitingOfflineCount = offlineRows.size,
+                tone = SemanticTone.WAITING,
+            )
+        }
+
+        if (pausedRows.isNotEmpty()) {
+            return CloudSummary(
+                state = CloudBannerState.PAUSED,
+                title = "Backup paused",
+                subtitle = "${pausedRows.size} ${if (pausedRows.size == 1) "item" else "items"} ready to resume from last saved offset",
+                progress = null,
+                backedUpCount = backedUpGalleryCount,
+                totalGalleryCount = totalGalleryCount,
+                remainingCount = pausedRows.size,
+                activeCount = 0,
+                pausedCount = pausedRows.size,
+                failedCount = failedRows.size,
+                waitingOfflineCount = 0,
+                tone = SemanticTone.WAITING,
+            )
+        }
+
+        if (failedRows.isNotEmpty()) {
+            return CloudSummary(
+                state = CloudBannerState.NEEDS_ATTENTION,
+                title = "${failedRows.size} ${if (failedRows.size == 1) "item needs" else "items need"} attention",
+                subtitle = failedRows.first().first.blockReason ?: "Verification failed — tap Retry",
+                progress = null,
+                backedUpCount = backedUpGalleryCount,
+                totalGalleryCount = totalGalleryCount,
+                remainingCount = failedRows.size,
+                activeCount = 0,
+                pausedCount = 0,
+                failedCount = failedRows.size,
+                waitingOfflineCount = 0,
+                tone = SemanticTone.FAILED,
+            )
+        }
+
+        if (totalGalleryCount == 0 && history.isEmpty()) {
+            return CloudSummary(
+                state = CloudBannerState.EMPTY,
+                title = "Cloud backup ready",
+                subtitle = if (autoBackupEnabled) "Auto-backup on • $destinationLabel" else "Auto-backup off • $destinationLabel",
+                progress = null,
+                backedUpCount = 0,
+                totalGalleryCount = 0,
+                remainingCount = 0,
+                activeCount = 0,
+                pausedCount = 0,
+                failedCount = 0,
+                waitingOfflineCount = 0,
+                tone = SemanticTone.NEUTRAL,
+            )
+        }
+
+        if (unbackedGalleryCount > 0) {
+            return CloudSummary(
+                state = CloudBannerState.PENDING_BACKUP,
+                title = "$unbackedGalleryCount ${if (unbackedGalleryCount == 1) "item" else "items"} not backed up",
+                subtitle = if (autoBackupEnabled) {
+                    "Auto-backup enabled • Ready to sync to $destinationLabel"
+                } else {
+                    "Auto-backup is off • Tap Back up all or select items"
+                },
+                progress = null,
+                backedUpCount = backedUpGalleryCount,
+                totalGalleryCount = totalGalleryCount,
+                remainingCount = unbackedGalleryCount,
+                activeCount = 0,
+                pausedCount = 0,
+                failedCount = 0,
+                waitingOfflineCount = 0,
+                tone = SemanticTone.WAITING,
+            )
+        }
+
+        val lastSaved = history.firstOrNull()?.displayName
+        return CloudSummary(
+            state = CloudBannerState.ALL_BACKED_UP,
+            title = "Backup complete",
+            subtitle = if (lastSaved != null) {
+                "All $backedUpGalleryCount items verified on $destinationLabel • Last: $lastSaved"
+            } else {
+                "All $backedUpGalleryCount items verified on $destinationLabel"
+            },
+            progress = 1f,
+            backedUpCount = backedUpGalleryCount,
+            totalGalleryCount = totalGalleryCount,
+            remainingCount = remainingQueueCount,
+            activeCount = 0,
+            pausedCount = 0,
+            failedCount = 0,
+            waitingOfflineCount = 0,
+            tone = SemanticTone.VERIFIED,
+        )
+    }
+
+    fun formatFileSize(bytes: Long): String {
+        if (bytes < 1024L) return "$bytes B"
+        val kb = bytes / 1024.0
+        if (kb < 1024.0) return String.format(Locale.US, "%.0f KB", kb)
+        val mb = kb / 1024.0
+        if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
+        return String.format(Locale.US, "%.2f GB", mb / 1024.0)
+    }
+
+    fun formatDuration(durationMillis: Long): String {
+        val totalSeconds = (durationMillis / 1000L).coerceAtLeast(0L)
+        val hours = totalSeconds / 3600L
+        val minutes = (totalSeconds % 3600L) / 60L
+        val seconds = totalSeconds % 60L
+        return if (hours > 0L) {
+            String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+        } else {
+            String.format(Locale.US, "%d:%02d", minutes, seconds)
+        }
+    }
+}

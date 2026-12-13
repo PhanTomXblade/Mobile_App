@@ -1,0 +1,21 @@
+{
+  "name": "mobile-backup",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node scripts/run.mjs android",
+    "dev": "node scripts/run.mjs android",
+    "android": "node scripts/run.mjs android",
+    "android:build": "node scripts/run.mjs gradle :app:assembleDebug",
+    "android:install": "node scripts/run.mjs gradle :app:installDebug",
+    "android:test": "node scripts/run.mjs gradle :app:testDebugUnitTest",
+    "android:lint": "node scripts/run.mjs gradle :app:lintDebug",
+    "android:emulator": "node scripts/run.mjs emulator",
+    "gradle": "node scripts/run.mjs gradle",
+    "pc": "node scripts/run.mjs pc",
+    "contracts:test": "npm --prefix contracts test",
+    "contracts:typecheck": "npm --prefix contracts run typecheck",
+    "test": "node scripts/run.mjs test",
+    "check": "node scripts/run.mjs check"
+  }
+}

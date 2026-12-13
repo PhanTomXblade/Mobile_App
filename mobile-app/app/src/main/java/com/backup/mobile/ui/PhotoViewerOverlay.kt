@@ -1,0 +1,373 @@
+package com.backup.mobile.ui
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.backup.mobile.data.GalleryItem
+import com.backup.mobile.domain.Phase
+import com.backup.mobile.ui.icons.GalleryIcons
+import com.backup.mobile.ui.theme.LocalBackupColors
+import java.text.DateFormat
+import java.util.Date
+
+/** Full-screen mobile gallery photo/video lightbox with live cloud backup controls. */
+@Composable
+fun PhotoViewerOverlay(
+    tiles: List<GalleryTileState>,
+    currentMediaId: String,
+    destinationLabel: String,
+    loadPreview: suspend (GalleryItem) -> ImageBitmap?,
+    onSelectMedia: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onBackUpSingle: (GalleryItem) -> Unit,
+    onPauseItem: (Long) -> Unit,
+    onResumeItem: (Long) -> Unit,
+    onCancelItem: (Long) -> Unit,
+) {
+    val index = tiles.indexOfFirst { it.item.mediaId == currentMediaId }
+    if (index < 0) return
+    val tile = tiles[index]
+    val hasPrev = index > 0
+    val hasNext = index < tiles.lastIndex
+
+    var preview by remember(tile.item.mediaId) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(tile.item.mediaId) {
+        preview = loadPreview(tile.item)
+    }
+
+    val semantic = LocalBackupColors.current
+    val badgeColor = when (tile.tone) {
+        SemanticTone.VERIFIED -> semantic.verified
+        SemanticTone.TRANSFERRING -> semantic.transferring
+        SemanticTone.WAITING -> semantic.waiting
+        SemanticTone.FAILED -> semantic.failed
+        SemanticTone.NEUTRAL -> Color.White.copy(alpha = 0.7f)
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xFF0A0C10)),
+        ) {
+            // Center media preview
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(vertical = 84.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                val bmp = preview
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp,
+                        contentDescription = tile.item.displayName,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    SampleOrPlaceholderTile(
+                        item = tile.item,
+                        modifier = Modifier
+                            .fillMaxWidth(0.86f)
+                            .height(340.dp)
+                            .clip(RoundedCornerShape(16.dp)),
+                    )
+                }
+
+                // Prev / Next chevrons
+                if (hasPrev) {
+                    IconButton(
+                        onClick = { onSelectMedia(tiles[index - 1].item.mediaId) },
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(8.dp)
+                            .size(48.dp)
+                            .background(Color.Black.copy(alpha = 0.55f), CircleShape),
+                    ) {
+                        Icon(
+                            imageVector = GalleryIcons.ChevronLeft,
+                            contentDescription = "Previous item",
+                            tint = Color.White,
+                        )
+                    }
+                }
+                if (hasNext) {
+                    IconButton(
+                        onClick = { onSelectMedia(tiles[index + 1].item.mediaId) },
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(8.dp)
+                            .size(48.dp)
+                            .background(Color.Black.copy(alpha = 0.55f), CircleShape),
+                    ) {
+                        Icon(
+                            imageVector = GalleryIcons.ChevronRight,
+                            contentDescription = "Next item",
+                            tint = Color.White,
+                        )
+                    }
+                }
+            }
+
+            // Top bar
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .statusBarsPadding()
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        imageVector = GalleryIcons.ChevronLeft,
+                        contentDescription = "Close viewer",
+                        tint = Color.White,
+                    )
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = tile.item.displayName,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val formattedDate = remember(tile.item.dateTakenMillis) {
+                        DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+                            .format(Date(tile.item.dateTakenMillis))
+                    }
+                    Text(
+                        text = "$formattedDate • ${tile.item.bucketName} • ${GalleryStateMapper.formatFileSize(tile.item.sizeBytes)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.White.copy(alpha = 0.72f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            // Bottom cloud backup status & controls sheet
+            Surface(
+                color = Color(0xFF161A22),
+                contentColor = Color.White,
+                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .navigationBarsPadding(),
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(
+                            imageVector = when {
+                                tile.isBackedUp -> GalleryIcons.CloudDone
+                                tile.isActive || tile.phase == Phase.QUEUED -> GalleryIcons.CloudUpload
+                                tile.phase == Phase.PAUSED -> GalleryIcons.Pause
+                                else -> GalleryIcons.CloudOff
+                            },
+                            contentDescription = null,
+                            tint = badgeColor,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = tile.statusLabel,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                            )
+                            Text(
+                                text = if (tile.isBackedUp) {
+                                    "Verified receipt saved on $destinationLabel"
+                                } else {
+                                    "Destination: $destinationLabel"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White.copy(alpha = 0.72f),
+                            )
+                        }
+                    }
+
+                    if (tile.phase == Phase.UPLOADING ||
+                        tile.phase == Phase.CHECKING_SAVED_FILE ||
+                        tile.phase == Phase.COMMITTING
+                    ) {
+                        Spacer(Modifier.height(10.dp))
+                        if (tile.phase == Phase.UPLOADING) {
+                            LinearProgressIndicator(
+                                progress = { tile.uploadFraction },
+                                color = semantic.transferring,
+                                trackColor = Color.White.copy(alpha = 0.16f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(3.dp)),
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                color = semantic.transferring,
+                                trackColor = Color.White.copy(alpha = 0.16f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(3.dp)),
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        val row = tile.queueRow
+                        when (tile.phase) {
+                            null, Phase.CANCELLED -> {
+                                Button(
+                                    onClick = { onBackUpSingle(tile.item) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp),
+                                ) {
+                                    Icon(GalleryIcons.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Back up now")
+                                }
+                            }
+                            Phase.QUEUED, Phase.UPLOADING -> {
+                                if (row != null) {
+                                    FilledTonalButton(
+                                        onClick = { onPauseItem(row.id) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp),
+                                    ) {
+                                        Text("Pause")
+                                    }
+                                    OutlinedButton(
+                                        onClick = { onCancelItem(row.id) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp),
+                                    ) {
+                                        Text("Cancel", color = Color.White)
+                                    }
+                                }
+                            }
+                            Phase.PAUSED, Phase.WAITING_FOR_PC -> {
+                                if (row != null) {
+                                    Button(
+                                        onClick = { onResumeItem(row.id) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp),
+                                    ) {
+                                        Text("Resume")
+                                    }
+                                    OutlinedButton(
+                                        onClick = { onCancelItem(row.id) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp),
+                                    ) {
+                                        Text("Cancel", color = Color.White)
+                                    }
+                                }
+                            }
+                            Phase.CHECKING_SAVED_FILE, Phase.COMMITTING -> {
+                                TextButton(
+                                    onClick = { row?.let { onCancelItem(it.id) } },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text("Checking final result…", color = Color.White.copy(alpha = 0.85f))
+                                }
+                            }
+                            Phase.FAILED -> {
+                                if (row != null) {
+                                    Button(
+                                        onClick = { onResumeItem(row.id) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp),
+                                    ) {
+                                        Text("Retry backup")
+                                    }
+                                    OutlinedButton(
+                                        onClick = { onCancelItem(row.id) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp),
+                                    ) {
+                                        Text("Dismiss", color = Color.White)
+                                    }
+                                }
+                            }
+                            Phase.SAVED, Phase.ALREADY_BACKED_UP -> {
+                                Text(
+                                    text = "Safe on ${destinationLabel}. Deleting local copies never affects the PC copy.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color.White.copy(alpha = 0.7f),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

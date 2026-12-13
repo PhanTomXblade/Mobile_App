@@ -1,0 +1,30 @@
+{
+    "valid":  [
+                  {
+                      "value":  {
+                                    "request_id":  "req1",
+                                    "expires_at":  "2026-12-12T10:00:00Z",
+                                    "exchange_secret":  "secret-1234567890abcdef"
+                                },
+                      "name":  "basic"
+                  }
+              ],
+    "schema":  "pairingRequestResponse",
+    "invalid":  [
+                    {
+                        "value":  {
+                                      "request_id":  "req1",
+                                      "expires_at":  "tomorrow",
+                                      "exchange_secret":  "secret-1234567890abcdef"
+                                  },
+                        "name":  "bad time"
+                    },
+                    {
+                        "value":  {
+                                      "expires_at":  "2026-12-12T10:00:00Z",
+                                      "request_id":  "req1"
+                                  },
+                        "name":  "missing secret"
+                    }
+                ]
+}

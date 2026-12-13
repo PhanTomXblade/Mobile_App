@@ -1,0 +1,47 @@
+{
+    "valid":  [
+                  {
+                      "value":  {
+                                    "nonce":  "n0nce-1234567890abcdef",
+                                    "device_name":  "Pixel 8",
+                                    "client_version":  "1.0.0"
+                                },
+                      "name":  "basic"
+                  }
+              ],
+    "schema":  "pairingRequest",
+    "invalid":  [
+                    {
+                        "value":  {
+                                      "nonce":  "n0nce-1234567890abcdef",
+                                      "client_version":  "1.0.0"
+                                  },
+                        "name":  "missing device_name"
+                    },
+                    {
+                        "value":  {
+                                      "nonce":  "x",
+                                      "device_name":  "P",
+                                      "client_version":  "1"
+                                  },
+                        "name":  "short nonce"
+                    },
+                    {
+                        "value":  {
+                                      "nonce":  12345678901234567890,
+                                      "device_name":  "P",
+                                      "client_version":  "1"
+                                  },
+                        "name":  "wrong type"
+                    },
+                    {
+                        "value":  {
+                                      "nonce":  "n0nce-1234567890abcdef",
+                                      "device_name":  "P",
+                                      "client_version":  "1",
+                                      "extra":  1
+                                  },
+                        "name":  "unknown field"
+                    }
+                ]
+}
