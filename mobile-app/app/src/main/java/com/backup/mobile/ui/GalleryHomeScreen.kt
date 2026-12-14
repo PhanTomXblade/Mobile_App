@@ -8,6 +8,8 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,6 +21,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -42,7 +47,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -97,6 +103,8 @@ fun GalleryHomeScreen(
                     selectedCount = state.selectedMediaIds.size,
                     onClear = onClearSelection,
                     onSelectAll = onSelectAllVisible,
+                    destination = state.settings.destinationLabel,
+                    onBackup = onBackUpSelected,
                 )
             } else {
                 GalleryTopBar(
@@ -147,50 +155,6 @@ fun GalleryHomeScreen(
             }
         }
 
-        // Floating multi-select cloud upload bar at the bottom of the gallery.
-        if (state.isSelectionMode) {
-            Surface(
-                tonalElevation = 6.dp,
-                shadowElevation = 8.dp,
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.surface,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
-                    .fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        val count = state.selectedMediaIds.size
-                        Text(
-                            text = "$count ${if (count == 1) "item" else "items"} selected",
-                            style = MaterialTheme.typography.titleSmall,
-                        )
-                        Text(
-                            text = "Upload to ${state.settings.destinationLabel}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Button(
-                        onClick = onBackUpSelected,
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        Icon(
-                            imageVector = GalleryIcons.CloudUpload,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text("Back up")
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -224,7 +188,11 @@ private fun GalleryTopBar(
     }
     val shortStatus = when (summary.state) {
         CloudBannerState.ALL_BACKED_UP -> "Synced"
-        CloudBannerState.UPLOADING -> "Uploading"
+        CloudBannerState.UPLOADING -> if (summary.speedBytesPerSec > 0L) {
+            GalleryStateMapper.formatSpeed(summary.speedBytesPerSec)
+        } else {
+            "Uploading"
+        }
         CloudBannerState.VERIFYING -> "Verifying"
         CloudBannerState.COMMITTING -> "Saving"
         CloudBannerState.PAUSED -> "Paused"
@@ -234,15 +202,18 @@ private fun GalleryTopBar(
         CloudBannerState.EMPTY -> "Cloud"
     }
 
-    TopAppBar(
-        title = {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val compact = maxWidth < 300.dp * LocalDensity.current.fontScale
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
                 text = "Photos",
-                style = MaterialTheme.typography.headlineSmall,
+                style = if (compact) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
             )
-        },
-        actions = {
             Surface(
                 onClick = onOpenCloudSheet,
                 shape = RoundedCornerShape(24.dp),
@@ -250,6 +221,7 @@ private fun GalleryTopBar(
                 contentColor = pillContent,
                 modifier = Modifier
                     .padding(end = 12.dp)
+                    .widthIn(min = 48.dp)
                     .heightIn(min = 48.dp)
                     .semantics {
                         contentDescription = "Cloud backup status: ${summary.title}. Open details."
@@ -258,7 +230,7 @@ private fun GalleryTopBar(
                 Row(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                 ) {
                     if (summary.state == CloudBannerState.UPLOADING ||
                         summary.state == CloudBannerState.VERIFYING ||
@@ -276,37 +248,54 @@ private fun GalleryTopBar(
                             modifier = Modifier.size(18.dp),
                         )
                     }
-                    Text(
-                        text = shortStatus,
-                        style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1,
-                    )
+                    if (!compact) Text(shortStatus, style = MaterialTheme.typography.labelLarge)
                 }
             }
-        },
-    )
+        }
+    }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SelectionTopBar(
     selectedCount: Int,
     onClear: () -> Unit,
     onSelectAll: () -> Unit,
+    destination: String,
+    onBackup: () -> Unit,
 ) {
-    TopAppBar(
-        title = { Text("$selectedCount selected", style = MaterialTheme.typography.titleLarge) },
-        navigationIcon = {
-            TextButton(onClick = onClear, modifier = Modifier.heightIn(min = 48.dp)) {
-                Text("Cancel")
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val compact = maxWidth < 410.dp * LocalDensity.current.fontScale
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onClear, modifier = Modifier.size(48.dp)) {
+                Icon(GalleryIcons.ChevronLeft, contentDescription = "Cancel selection")
             }
-        },
-        actions = {
-            TextButton(onClick = onSelectAll, modifier = Modifier.heightIn(min = 48.dp)) {
-                Text("Select all")
+            Text(
+                text = if (compact) "$selectedCount" else "$selectedCount selected",
+                modifier = Modifier.weight(1f).semantics { contentDescription = "$selectedCount selected" },
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (compact) {
+                IconButton(onClick = onSelectAll, modifier = Modifier.size(48.dp)) {
+                    Icon(GalleryIcons.CheckCircle, contentDescription = "Select all")
+                }
+                FilledTonalButton(
+                    onClick = onBackup,
+                    contentPadding = PaddingValues(12.dp),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Icon(GalleryIcons.CloudUpload, contentDescription = "Back up to $destination")
+                }
+            } else {
+                TextButton(onClick = onSelectAll, modifier = Modifier.heightIn(min = 48.dp)) { Text("Select all") }
+                Button(onClick = onBackup, modifier = Modifier.heightIn(min = 48.dp)) { Text("Back up") }
             }
-        },
-    )
+        }
+    }
 }
 
 @Composable
@@ -325,15 +314,24 @@ private fun GalleryContentGrid(
     onResumeAll: () -> Unit,
     onRetryFailed: () -> Unit,
 ) {
-    val bottomPadding = if (state.isSelectionMode) 96.dp else 16.dp
+    val cellSize = (104.dp * LocalDensity.current.fontScale).coerceIn(96.dp, 148.dp)
 
     LazyVerticalGrid(
-        columns = GridCells.Adaptive(minSize = 112.dp),
+        columns = GridCells.Adaptive(minSize = cellSize),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
-        contentPadding = PaddingValues(bottom = bottomPadding),
+        contentPadding = PaddingValues(bottom = 16.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
+        if (state.isSelectionMode) {
+            item(span = { GridItemSpan(maxLineSpan) }, key = "selection-target") {
+                Text(
+                    "Upload to ${state.settings.destinationLabel}",
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
         // Cloud sync status banner (full width)
         item(span = { GridItemSpan(maxLineSpan) }, key = "cloud-status-card") {
             CloudSyncBannerCard(
@@ -433,6 +431,7 @@ private fun GalleryContentGrid(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CloudSyncBannerCard(
     summary: CloudSummary,
@@ -549,8 +548,8 @@ private fun CloudSyncBannerCard(
 
             // Inline cloud actions row
             Spacer(Modifier.height(8.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
+            FlowRow(
+                verticalArrangement = Arrangement.Center,
                 horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -558,8 +557,12 @@ private fun CloudSyncBannerCard(
                     text = if (autoBackupEnabled) "Auto-backup: On" else "Auto-backup: Off",
                     style = MaterialTheme.typography.labelMedium,
                     color = contentColor.copy(alpha = 0.85f),
+                    modifier = Modifier.align(Alignment.CenterVertically).padding(end = 8.dp),
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     when (summary.state) {
                         CloudBannerState.UPLOADING -> {
                             TextButton(onClick = onOpenQueueTab, modifier = Modifier.heightIn(min = 48.dp)) {
@@ -635,19 +638,19 @@ private fun LimitedAccessBanner(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DateSectionHeader(
     section: GalleryDateSection,
     onBackUpSection: () -> Unit,
 ) {
-    Row(
+    FlowRow(
         modifier = Modifier
             .fillMaxWidth()
             .padding(start = 14.dp, end = 8.dp, top = 12.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Column(Modifier.weight(1f)) {
+        Column(Modifier.align(Alignment.CenterVertically)) {
             Text(
                 text = section.title,
                 style = MaterialTheme.typography.titleSmall,
@@ -740,7 +743,7 @@ private fun GalleryGridTile(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .height(34.dp)
+                    .heightIn(min = 34.dp)
                     .background(
                         Brush.verticalGradient(
                             listOf(Color.Transparent, Color.Black.copy(alpha = 0.45f)),
@@ -977,13 +980,14 @@ private fun PermissionEmptyState(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         contentAlignment = Alignment.Center,
     ) {
         Card(
             shape = RoundedCornerShape(24.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth(),
         ) {
             Column(
                 modifier = Modifier.padding(24.dp),
@@ -1038,6 +1042,7 @@ private fun PermissionEmptyState(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EmptyGalleryState(
     onRefresh: () -> Unit,
@@ -1046,10 +1051,14 @@ private fun EmptyGalleryState(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.widthIn(max = 460.dp),
+        ) {
             Icon(
                 imageVector = GalleryIcons.PhotoLibrary,
                 contentDescription = null,
@@ -1068,7 +1077,10 @@ private fun EmptyGalleryState(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(16.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Button(onClick = onRefresh, modifier = Modifier.heightIn(min = 48.dp)) {
                     Text("Refresh")
                 }

@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'">
+  <title>CloudPc</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="status-card" id="status-card" data-tone="waiting" role="status" aria-live="polite">
+      <div class="status-head">
+        <div>
+          <span class="badge" id="status-badge">Loading</span>
+          <h1 id="status-label">Starting CloudPc…</h1>
+          <p class="muted" id="status-detail">Initializing local HTTPS receiver and storage checks.</p>
+        </div>
+        <div class="actions">
+          <button type="button" class="btn btn-primary" id="btn-pause" disabled>Pause</button>
+          <button type="button" class="btn btn-secondary" id="btn-refresh">Refresh</button>
+        </div>
+      </div>
+      <dl class="metrics">
+        <div><dt>Active uploads</dt><dd id="metric-active">0</dd></div>
+        <div><dt>Transfer speed</dt><dd id="metric-speed">—</dd></div>
+        <div><dt>Saved files</dt><dd id="metric-committed">0</dd></div>
+        <div><dt>Receiver port</dt><dd id="metric-port">—</dd></div>
+      </dl>
+    </header>
+
+    <section class="card approval-card hidden" id="approval-card" aria-live="assertive">
+      <div class="card-head">
+        <div>
+          <span class="badge badge-waiting">Approval needed</span>
+          <h2 id="approval-title">A phone wants to pair</h2>
+          <p class="muted" id="approval-detail"></p>
+        </div>
+        <div class="actions">
+          <button type="button" class="btn btn-primary" id="btn-approve">Approve</button>
+          <button type="button" class="btn btn-danger" id="btn-deny">Deny</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Backup folder (NTFS)</h2>
+          <p class="mono muted" id="dest-path">No folder selected</p>
+          <p class="muted small" id="dest-id"></p>
+          <p class="muted small">New backups follow your phone’s albums, including Camera and Screenshots.</p>
+        </div>
+        <div class="actions">
+          <button type="button" class="btn btn-secondary" id="btn-choose-folder">Choose Folder…</button>
+          <button type="button" class="btn btn-secondary" id="btn-open-folder" disabled>Open Folder</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Pair a phone</h2>
+          <p class="muted small">Scan the QR code in the Android app on the same Wi-Fi network.</p>
+        </div>
+        <div class="actions">
+          <label class="select-label" for="host-select">Network address</label>
+          <select id="host-select" aria-label="Network address"></select>
+          <button type="button" class="btn btn-primary" id="btn-pair" disabled>Show QR Code</button>
+        </div>
+      </div>
+      <div class="invite-panel hidden" id="invite-panel">
+        <img id="qr-image" alt="Pairing QR code" width="220" height="220">
+        <div class="invite-meta">
+          <p class="small"><strong>One-time pairing link</strong> <span class="muted" id="invite-expiry"></span></p>
+          <p class="muted small mono" id="invite-folder"></p>
+          <code class="link-box" id="invite-link"></code>
+          <div class="actions">
+            <button type="button" class="btn btn-secondary" id="btn-copy-link">Copy Link</button>
+            <button type="button" class="btn btn-secondary" id="btn-dismiss-invite">Cancel Code</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Paired phones</h2>
+          <p class="muted small">Multiple phones can back up here at the same time. Approve each phone with a separate code. Each phone sees only its own receipts.</p>
+        </div>
+      </div>
+      <ul class="device-list" id="device-list"></ul>
+      <p class="muted small" id="no-devices">No phones paired yet.</p>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Startup</h2>
+          <p class="muted small">Auto-start CloudPc in the background when Windows starts.</p>
+        </div>
+        <label class="toggle-row" for="chk-start-with-pc">
+          <input type="checkbox" id="chk-start-with-pc" checked>
+          <span>Start with PC</span>
+        </label>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Diagnostics &amp; cleanup</h2>
+          <p class="muted small" id="cleanup-meta">Daily staging cleanup runs automatically.</p>
+        </div>
+        <div class="actions">
+          <button type="button" class="btn btn-secondary" id="btn-cleanup" disabled>Run Cleanup Now</button>
+        </div>
+      </div>
+      <p class="muted small mono" id="cert-fp"></p>
+      <pre class="log-box" id="log-box" aria-label="Recent connector events"></pre>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

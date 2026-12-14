@@ -2,230 +2,239 @@ package com.backup.mobile.data
 
 import androidx.room.withTransaction
 import com.backup.mobile.domain.Phase
+import com.backup.mobile.wire.Receipt
+import com.backup.mobile.wire.WireJson
+import java.time.Instant
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
+import kotlinx.serialization.encodeToString
 
-/** Result of the PC-side disk hash for one sealed version (digest endpoint, spec p. 13). */
-data class PcDigest(val sealedVersion: String, val byteLength: Long, val sha256: String)
+enum class CancelResult { CANCELLED, CHECKING_FINAL_RESULT, NOT_FOUND_OR_TERMINAL }
 
-data class CommitReceipt(val receiptId: String, val sha256: String, val byteLength: Long, val destinationLabel: String)
+private class RowChanged : Exception()
 
-/** Thrown when the target PC connector is temporarily unreachable. */
-class PcOfflineException(message: String = "Waiting for Home PC on Wi-Fi") : RuntimeException(message)
+/** Owns durable transitions. The worker may be stopped after any request or database write. */
+class BackupRepository(private val db: AppDatabase) {
+    private val dao = db.queueDao()
+    private val historyDao = db.historyDao()
+    private val paired = db.pairedPcDao().observeAll()
 
-/** Boundary to the Windows connector. A real OkHttp/tus adapter replaces the fake in Steps 4 and 6-7. */
-interface ReceiverAdapter {
-    suspend fun upload(item: QueueItemEntity, onOffset: suspend (Long) -> Unit)
-    suspend fun awaitDigest(item: QueueItemEntity): PcDigest
-    suspend fun commit(item: QueueItemEntity, digest: PcDigest): CommitReceipt
-}
-
-/**
- * Deterministic in-memory connector for UI and state-machine tests.
- * - [corruptDigest] simulates a PC that stored different bytes.
- * - [offline] simulates an unreachable PC connector so items transition to WAITING_FOR_PC.
- * - [stepDelayMs] paces simulated cloud uploads in the UI (defaults to 0L for instant unit tests).
- */
-class FakeReceiverAdapter(
-    @Volatile var corruptDigest: Boolean = false,
-    @Volatile var offline: Boolean = false,
-    private val stepDelayMs: Long = 0L,
-) : ReceiverAdapter {
-    override suspend fun upload(item: QueueItemEntity, onOffset: suspend (Long) -> Unit) {
-        if (offline) throw PcOfflineException()
-        val total = item.sizeBytes.coerceAtLeast(1L)
-        val start = item.offsetHint.coerceIn(0L, total)
-        if (start >= total) {
-            onOffset(total)
-            return
-        }
-        val remaining = total - start
-        val steps = if (stepDelayMs > 0L) 5 else 2
-        for (i in 1..steps) {
-            if (stepDelayMs > 0L) delay(stepDelayMs)
-            if (offline) throw PcOfflineException()
-            val next = if (i == steps) total else start + (remaining * i) / steps
-            onOffset(next)
-        }
+    val queue = dao.observeAll().combine(paired) { rows, pcs ->
+        val targets = pcs.map { it.targetId }.toSet()
+        rows.filter { it.targetId in targets }
+    }
+    val history = historyDao.observeAll().combine(paired) { rows, pcs ->
+        val targets = pcs.map { it.targetId }.toSet()
+        rows.filter { it.targetId in targets }
     }
 
-    override suspend fun awaitDigest(item: QueueItemEntity): PcDigest {
-        if (stepDelayMs > 0L) delay((stepDelayMs * 1.4).toLong())
-        if (offline) throw PcOfflineException()
-        val src = item.sourceSha256 ?: error("source hash missing")
-        val sha = if (corruptDigest) "0".repeat(64) else src
-        return PcDigest("seal-${item.id}", item.sizeBytes, sha)
-    }
-
-    override suspend fun commit(item: QueueItemEntity, digest: PcDigest): CommitReceipt {
-        if (stepDelayMs > 0L) delay(stepDelayMs)
-        if (offline) throw PcOfflineException()
-        return CommitReceipt("receipt-${item.commitKey}", digest.sha256, digest.byteLength, "Home PC")
-    }
-}
-
-fun interface Clock { fun now(): Long }
-
-/** Result of a cancel request; committing/verifying items cannot be cancelled locally. */
-enum class CancelResult {
-    CANCELLED,
-    CHECKING_FINAL_RESULT,
-    NOT_FOUND_OR_TERMINAL,
-}
-
-/**
- * Drives queue items through the durable cloud backup phase machine.
- * Success is recorded only after the PC digest and length match the phone's own source digest;
- * upload completion alone never counts.
- */
-class BackupRepository(
-    private val db: AppDatabase,
-    private val receiver: ReceiverAdapter,
-    private val clock: Clock = Clock { System.currentTimeMillis() },
-) {
-    val queue = db.queueDao().observeAll()
-    val history = db.historyDao().observeAll()
-
-    /** Returns the new row id, or -1 when this (target, media, version) is already queued. */
-    suspend fun enqueue(item: QueueItemEntity): Long = db.queueDao().insert(item)
-
-    suspend fun nextQueued(limit: Int): List<QueueItemEntity> = db.queueDao().nextQueued(limit)
-
-    /** On cold start, mark interrupted mid-upload rows as paused so the user can see/resume cleanly. */
-    suspend fun recoverAfterRestart() {
-        db.queueDao().recoverInterruptedUploads(clock.now())
-    }
-
-    suspend fun process(id: Long) {
-        val dao = db.queueDao()
-        var item = dao.get(id) ?: return
-        val initialPhase = Phase.valueOf(item.phase)
-        if (initialPhase.terminal || initialPhase == Phase.PAUSED) return
-
-        try {
-            if (initialPhase == Phase.QUEUED || initialPhase == Phase.WAITING_FOR_PC || initialPhase == Phase.UPLOADING) {
-                dao.setPhase(id, Phase.UPLOADING.name, reason = null, now = clock.now())
-                item = dao.get(id) ?: return
-                receiver.upload(item) { offset ->
-                    val current = dao.get(id) ?: throw CancellationException("Removed")
-                    if (Phase.valueOf(current.phase) != Phase.UPLOADING) {
-                        throw CancellationException("Paused or cancelled")
+    suspend fun enqueue(target: String, media: List<GalleryItem>, automatic: Boolean) {
+        media.chunked(100).forEach { page ->
+            db.withTransaction {
+                if (db.pairedPcDao().all().none { it.targetId == target }) return@withTransaction
+                for (item in page) {
+                    if (item.isSample || item.sizeBytes <= 0) continue
+                    val key = UUID.randomUUID().toString()
+                    val row = QueueItemEntity(
+                        targetId = target,
+                        mediaId = item.mediaId,
+                        sourceVersion = item.sourceVersion,
+                        displayName = item.displayName,
+                        sizeBytes = item.sizeBytes,
+                        phase = Phase.QUEUED.name,
+                        contentUri = item.contentUri,
+                        createKey = key,
+                        commitKey = key,
+                        automatic = automatic,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                    if (dao.insert(row) != -1L) continue
+                    val old = dao.find(target, item.mediaId, item.sourceVersion) ?: continue
+                    if (automatic) {
+                        if (old.automatic && old.phase == Phase.PAUSED.name &&
+                            old.blockReason == "Automatic backup settings changed"
+                        ) dao.resumeIfAllowed(old.id, System.currentTimeMillis())
+                        continue
                     }
-                    dao.setOffset(id, offset, clock.now())
+                    if (old.phase == Phase.CANCELLED.name) dao.update(row.copy(id = old.id))
+                    else if (old.phase in setOf("FAILED", "WAITING_FOR_PC", "PAUSED", "QUEUED")) {
+                        if (old.automatic) dao.update(old.copy(automatic = false))
+                        dao.resumeIfAllowed(old.id, System.currentTimeMillis())
+                    }
                 }
             }
+        }
+    }
 
-            // Re-check before entering verification in case user paused/cancelled right at 100%.
-            item = dao.get(id) ?: return
-            val beforeVerify = Phase.valueOf(item.phase)
-            if (beforeVerify == Phase.PAUSED || beforeVerify.terminal) return
+    private fun historyEntry(pc: PairedPcEntity, receipt: Receipt) = HistoryEntity(
+        receiptId = receipt.receiptId,
+        targetId = pc.targetId,
+        displayName = receipt.relativePath.substringAfterLast('/').substringAfterLast('\\'),
+        sizeBytes = receipt.byteLength,
+        destinationLabel = pc.pcName,
+        outcome = Phase.SAVED.name,
+        sha256 = receipt.sha256,
+        receiptJson = WireJson.json.encodeToString(receipt),
+        completedAt = Instant.parse(receipt.publishedAt).toEpochMilli(),
+    )
 
-            if (beforeVerify != Phase.COMMITTING) {
-                dao.setPhase(id, Phase.CHECKING_SAVED_FILE.name, reason = null, now = clock.now())
-                item = dao.get(id) ?: return
+    internal suspend fun importReceipts(client: ConnectorClient) {
+        client.importReceipts { receipts ->
+            db.withTransaction {
+                receipts.forEach { historyDao.insert(historyEntry(client.pc, it)) }
             }
-            val digest = receiver.awaitDigest(item)
-            if (digest.sha256 != item.sourceSha256 || digest.byteLength != item.sizeBytes) {
-                dao.setPhase(
-                    id = id,
-                    phase = Phase.FAILED.name,
-                    reason = "Saved file checksum mismatch on PC — tap Retry",
-                    now = clock.now(),
-                )
-                return // mismatch blocks commit
-            }
+        }
+    }
 
-            dao.setPhase(id, Phase.COMMITTING.name, reason = null, now = clock.now())
-            val receipt = receiver.commit(item, digest)
-            if (receipt.sha256 != item.sourceSha256 || receipt.byteLength != item.sizeBytes) {
-                dao.setPhase(
-                    id = id,
-                    phase = Phase.FAILED.name,
-                    reason = "Receipt verification mismatch — tap Retry",
-                    now = clock.now(),
-                )
-                return
+    /** A cancelled or paused row must never be revived by a delayed network reply. */
+    private suspend fun update(previous: QueueItemEntity, next: QueueItemEntity): QueueItemEntity =
+        db.withTransaction {
+            val current = dao.get(previous.id)
+            if (current != previous || db.pairedPcDao().all().none { it.targetId == current.targetId }) throw RowChanged()
+            next.copy(updatedAt = System.currentTimeMillis()).also { dao.update(it) }
+        }
+
+    private suspend fun complete(
+        item: QueueItemEntity,
+        pc: PairedPcEntity,
+        receipt: Receipt,
+        outcome: Phase,
+    ) = db.withTransaction {
+        check(receipt.deviceId == pc.deviceId && receipt.destinationId == pc.destinationId)
+        check(receipt.sha256 == item.sourceSha256 && receipt.byteLength == item.sizeBytes)
+        historyDao.insert(historyEntry(pc, receipt))
+        update(item, item.copy(
+            phase = outcome.name, receiptId = receipt.receiptId,
+            blockReason = null, offsetHint = item.sizeBytes,
+        ))
+    }
+
+    internal suspend fun verifyHistory(client: ConnectorClient, entry: HistoryEntity): Boolean {
+        check(entry.targetId == client.pc.targetId)
+        val receipt = WireJson.json.decodeFromString<Receipt>(requireNotNull(entry.receiptJson))
+        if (client.verify(receipt)) return true
+        // Retirement only removes the stale receipt. It never deletes the published media.
+        db.withTransaction {
+            val target = client.pc.targetId
+            historyDao.retire(target, receipt.receiptId)
+            for (saved in dao.savedWith(target, receipt.receiptId)) {
+                dao.update(freshAttempt(saved, "The PC copy changed or is missing. Retry to save it again."))
             }
-            completeWithReceipt(item, receipt)
-        } catch (e: PcOfflineException) {
-            val current = dao.get(id) ?: return
-            val phase = Phase.valueOf(current.phase)
-            if (!phase.terminal && phase != Phase.PAUSED) {
-                val msg = if (phase == Phase.COMMITTING || phase == Phase.CHECKING_SAVED_FILE) {
-                    "Checking final result when PC reconnects"
-                } else {
-                    e.message ?: "Waiting for PC"
+        }
+        return false
+    }
+
+    private fun freshAttempt(item: QueueItemEntity, reason: String): QueueItemEntity {
+        val key = UUID.randomUUID().toString()
+        return item.copy(
+            phase = Phase.FAILED.name, blockReason = reason, createKey = key, commitKey = key,
+            uploadId = null, sealedVersion = null, offsetHint = 0, receiptId = null, sourceSha256 = null,
+        )
+    }
+
+    /** Returns false to request a delayed retry without losing the current operation. */
+    internal suspend fun process(
+        initial: QueueItemEntity,
+        client: ConnectorClient,
+        source: MediaStoreGallerySource,
+    ): Boolean {
+        if (client.pc.targetId != initial.targetId) return true
+        var item = initial
+        try {
+            if (item.phase != Phase.COMMITTING.name && item.phase != Phase.CHECKING_SAVED_FILE.name) {
+                item = update(item, item.copy(phase = Phase.UPLOADING.name, blockReason = null))
+                if (item.sourceSha256 == null) {
+                    val hash = source.computeSha256(item)
+                    item = update(item, item.copy(sourceSha256 = hash))
                 }
-                dao.setPhase(id, Phase.WAITING_FOR_PC.name, reason = msg, now = clock.now())
+                if (item.uploadId == null) {
+                    source.checkVersion(item)
+                    val candidate = historyDao.matching(item.targetId, requireNotNull(item.sourceSha256), item.sizeBytes)
+                    if (candidate != null && verifyHistory(client, candidate)) {
+                        val receipt = WireJson.json.decodeFromString<Receipt>(requireNotNull(candidate.receiptJson))
+                        complete(item, client.pc, receipt, Phase.ALREADY_BACKED_UP)
+                        return true
+                    }
+                    val id = client.create(item, source.uploadMetadata(item))
+                    item = update(item, item.copy(uploadId = id))
+                }
+                client.upload(item, { offset -> source.open(item, offset) }) { offset ->
+                    item = update(item, item.copy(offsetHint = offset))
+                }
+                val version = client.seal(item)
+                item = update(item, item.copy(phase = Phase.CHECKING_SAVED_FILE.name, sealedVersion = version))
             }
+
+            if (item.phase == Phase.CHECKING_SAVED_FILE.name) {
+                client.verifyDigest(item)
+                source.checkVersion(item)
+                item = update(item, item.copy(phase = Phase.COMMITTING.name, blockReason = null))
+            }
+            // COMMITTING is persisted before the request. Replay that exact key after any ambiguous result.
+            val receipt = client.commit(item)
+            if (receipt.operationId != item.commitKey) {
+                if (!client.verify(receipt)) throw PcOfflineException("Retrying after an edited PC copy")
+                complete(item, client.pc, receipt, Phase.ALREADY_BACKED_UP)
+                // A leftover sealed upload expires safely if cleanup is interrupted.
+                try {
+                    client.cancel(requireNotNull(item.uploadId))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // The receipt and terminal queue state are already durable.
+                }
+            } else {
+                complete(item, client.pc, receipt, Phase.SAVED)
+            }
+            return true
         } catch (e: CancellationException) {
             throw e
+        } catch (_: RowChanged) {
+            return true
         } catch (e: Exception) {
-            val current = dao.get(id) ?: return
-            if (!Phase.valueOf(current.phase).terminal) {
-                dao.setPhase(
-                    id = id,
-                    phase = Phase.FAILED.name,
-                    reason = e.message ?: "Transfer error — tap Retry",
-                    now = clock.now(),
-                )
+            return recordFailure(item, e)
+        }
+    }
+
+    private suspend fun recordFailure(item: QueueItemEntity, e: Exception): Boolean {
+        val retry = e is PcOfflineException || item.phase == Phase.COMMITTING.name
+        val next = when {
+            item.phase == Phase.COMMITTING.name -> item.copy(blockReason = "Checking final result when the PC reconnects")
+            e is PcOfflineException && item.phase == Phase.CHECKING_SAVED_FILE.name -> item.copy(blockReason = e.message)
+            e is PcOfflineException -> item.copy(phase = Phase.WAITING_FOR_PC.name, blockReason = e.message)
+            e is UploadExpired -> freshAttempt(item, requireNotNull(e.message))
+            else -> item.copy(
+                phase = Phase.FAILED.name,
+                blockReason = if (e is TransferFailure) e.message else "Cannot read the media. Check access and retry.",
+            )
+        }
+        try {
+            update(item, next)
+        } catch (_: RowChanged) {
+            return true
+        }
+        return !retry
+    }
+
+    suspend fun pause(id: Long): Boolean =
+        dao.pauseIfAllowed(id, "Paused by user", System.currentTimeMillis()) > 0
+
+    suspend fun pauseAll(target: String) = dao.pauseAllAllowed(target, "Paused by user", System.currentTimeMillis())
+    suspend fun resume(id: Long): Boolean = dao.resumeIfAllowed(id, System.currentTimeMillis()) > 0
+    suspend fun resumeAll(target: String) = dao.resumeAllPaused(target, System.currentTimeMillis())
+    suspend fun retryAllFailed(target: String) = dao.retryAllFailed(target, System.currentTimeMillis())
+
+    suspend fun cancel(id: Long): CancelResult = db.withTransaction {
+        val item = dao.get(id) ?: return@withTransaction CancelResult.NOT_FOUND_OR_TERMINAL
+        val phase = Phase.valueOf(item.phase)
+        when {
+            phase == Phase.COMMITTING || phase == Phase.CHECKING_SAVED_FILE -> CancelResult.CHECKING_FINAL_RESULT
+            phase.isBackedUp || phase == Phase.CANCELLED -> CancelResult.NOT_FOUND_OR_TERMINAL
+            else -> {
+                dao.update(item.copy(phase = Phase.CANCELLED.name, updatedAt = System.currentTimeMillis()))
+                CancelResult.CANCELLED
             }
-        }
-    }
-
-    /** Receipt, terminal state and history change together; replaying a receipt adds no second entry. */
-    suspend fun completeWithReceipt(item: QueueItemEntity, receipt: CommitReceipt) {
-        db.withTransaction {
-            db.historyDao().insert(
-                HistoryEntity(
-                    receiptId = receipt.receiptId,
-                    displayName = item.displayName,
-                    sizeBytes = item.sizeBytes,
-                    destinationLabel = receipt.destinationLabel,
-                    outcome = Phase.SAVED.name,
-                    completedAt = clock.now(),
-                ),
-            )
-            db.queueDao().setPhase(item.id, Phase.SAVED.name, reason = null, now = clock.now())
-        }
-    }
-
-    suspend fun pause(id: Long, reason: String = "Paused by user"): Boolean =
-        db.queueDao().pauseIfAllowed(id, reason, clock.now()) > 0
-
-    suspend fun pauseAll(reason: String = "Paused by user"): Int =
-        db.queueDao().pauseAllAllowed(reason, clock.now())
-
-    suspend fun resume(id: Long): Boolean =
-        db.queueDao().resumeIfAllowed(id, clock.now()) > 0
-
-    suspend fun resumeAll(): Int =
-        db.queueDao().resumeAllPaused(clock.now())
-
-    suspend fun retryAllFailed(): Int =
-        db.queueDao().retryAllFailed(clock.now())
-
-    /**
-     * Cancels a queued, paused, waiting, failed, or mid-upload row.
-     * Never cancels or removes a file once it is verifying or committing on the PC.
-     */
-    suspend fun cancel(id: Long): CancelResult {
-        val current = db.queueDao().get(id) ?: return CancelResult.NOT_FOUND_OR_TERMINAL
-        val phase = Phase.valueOf(current.phase)
-        if (phase == Phase.CHECKING_SAVED_FILE || phase == Phase.COMMITTING) {
-            db.queueDao().setPhase(
-                id = id,
-                phase = phase.name,
-                reason = "Checking final result — already received by PC",
-                now = clock.now(),
-            )
-            return CancelResult.CHECKING_FINAL_RESULT
-        }
-        if (phase.terminal) return CancelResult.NOT_FOUND_OR_TERMINAL
-        return if (db.queueDao().deleteIfPending(id) > 0) {
-            CancelResult.CANCELLED
-        } else {
-            CancelResult.NOT_FOUND_OR_TERMINAL
         }
     }
 }

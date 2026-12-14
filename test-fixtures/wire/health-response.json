@@ -1,0 +1,40 @@
+{
+  "schema": "healthResponse",
+  "valid": [
+    {
+      "name": "active destination",
+      "value": {
+        "device_id": "d1",
+        "destination_id": "r2",
+        "pc_name": "Home PC"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "invalid device",
+      "value": {
+        "device_id": "",
+        "destination_id": "r2",
+        "pc_name": "Home PC"
+      }
+    },
+    {
+      "name": "unexpected token",
+      "value": {
+        "device_id": "d1",
+        "destination_id": "r2",
+        "pc_name": "Home PC",
+        "device_token": "example-token-0123456789abcdef0123456789abcdef"
+      }
+    },
+    {
+      "name": "wrong type",
+      "value": {
+        "device_id": "d1",
+        "destination_id": "r2",
+        "pc_name": 42
+      }
+    }
+  ]
+}

@@ -42,7 +42,7 @@ class PairingClientTest {
                     synchronized(recorded) { recorded += request }
                     val path = request.path.orEmpty()
                     return when {
-                        path == "/api/mobile/v2/pairing/requests" -> {
+                        path == "/api/mobile/v2/pairing/request" -> {
                             if (requestStatus in 200..201) {
                                 MockResponse().setResponseCode(requestStatus).setBody(
                                     """{"request_id":"req-1","exchange_secret":"${"s".repeat(24)}","expires_at":"${Instant.now().plusSeconds(60)}"}""",
@@ -113,6 +113,24 @@ class PairingClientTest {
     }
 
     @Test
+    fun correctPinStillRequiresTheCertificateHostname() {
+        val route = qr().copy(host = "127.0.0.1")
+        val http = PinnedTls.client(pcFingerprint, route.host)
+        // Exercise the production LAN hostname against a loopback-only certificate.
+        val client = http.newBuilder().dns(object : okhttp3.Dns {
+            override fun lookup(hostname: String) = listOf(java.net.InetAddress.getByName(route.host))
+        }).build()
+        val hostname = PinnedTls.authority("192.168.1.2")
+        val request = okhttp3.Request.Builder().url("https://$hostname:${server.port}/health").build()
+        try {
+            client.newCall(request).execute().close()
+            fail("The pin alone must not authorize a different hostname")
+        } catch (_: javax.net.ssl.SSLPeerUnverifiedException) {
+            assertTrue(recorded.isEmpty())
+        }
+    }
+
+    @Test
     fun declinedOnPc() {
         exchangeStatuses.add(403)
         val kind = pairingKind {
@@ -167,5 +185,25 @@ class PairingClientTest {
             c.checkReachable("127.0.0.1", server.port, "11".repeat(32), token),
         )
         assertEquals(Reachability.UNREACHABLE, c.checkReachable("127.0.0.1", 1, pcFingerprint, token))
+    }
+
+    @Test
+    fun localNetworkPermissionErrorIsDistinctFromGenericUnreachable() {
+        val lanBlockedServer = MockWebServer().apply { start() }
+        try {
+            // Simulate EPERM socket failure message translation in PairingClient.
+            val client = PairingClient(pollIntervalMs = 10L)
+            val method = PairingClient::class.java.getDeclaredMethod("translate", java.io.IOException::class.java)
+            method.isAccessible = true
+            val translated = method.invoke(client, java.net.SocketException("sendto failed: EPERM (Operation not permitted)")) as PairingException
+            assertEquals(PairingFailure.UNREACHABLE, translated.kind)
+            assertTrue(translated.message!!.contains("Local network access", ignoreCase = true))
+
+            val generic = method.invoke(client, java.net.ConnectException("Connection refused")) as PairingException
+            assertEquals(PairingFailure.UNREACHABLE, generic.kind)
+            assertTrue(generic.message!!.contains("Cannot reach the PC", ignoreCase = true))
+        } finally {
+            lanBlockedServer.shutdown()
+        }
     }
 }

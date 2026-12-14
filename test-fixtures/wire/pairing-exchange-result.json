@@ -1,0 +1,52 @@
+{
+  "schema": "pairingExchangeResult",
+  "valid": [
+    {
+      "name": "approved",
+      "value": {
+        "device_id": "d1",
+        "destination_id": "r2",
+        "pc_name": "Home PC",
+        "device_token": "example-token-0123456789abcdef0123456789abcdef"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "missing token",
+      "value": {
+        "device_id": "d1",
+        "destination_id": "r2",
+        "pc_name": "Home PC"
+      }
+    },
+    {
+      "name": "short token",
+      "value": {
+        "device_id": "d1",
+        "destination_id": "r2",
+        "pc_name": "Home PC",
+        "device_token": "x"
+      }
+    },
+    {
+      "name": "absent destination",
+      "value": {
+        "device_id": "d1",
+        "destination_id": null,
+        "pc_name": "Home PC",
+        "device_token": "example-token-0123456789abcdef0123456789abcdef"
+      }
+    },
+    {
+      "name": "conflicting result",
+      "value": {
+        "device_id": "d1",
+        "destination_id": "r2",
+        "pc_name": "Home PC",
+        "device_token": "example-token-0123456789abcdef0123456789abcdef",
+        "error": "denied"
+      }
+    }
+  ]
+}

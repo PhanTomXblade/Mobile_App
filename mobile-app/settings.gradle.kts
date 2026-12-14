@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "BackupMobile"
+rootProject.name = "ClouDroid"
 include(":app")

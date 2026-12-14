@@ -1,8 +1,12 @@
 package com.backup.mobile.wire
 
+import com.backup.mobile.pairing.PairingQrParser
+import com.backup.mobile.pairing.QrParse
 import java.io.File
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -25,7 +29,11 @@ class WireFixtureTest {
             Json.parseToJsonElement(it.readText()).jsonObject["schema"]!!.jsonPrimitive.content
         }.sorted()
         assertEquals(
-            listOf("commitRequest", "digestResponse", "pairingRequest", "pairingRequestResponse", "receipt", "uploadStatus"),
+            listOf(
+                "commitRequest", "digestResponse", "errorResponse", "healthResponse",
+                "pairingExchangeRequest", "pairingExchangeResult", "pairingQr",
+                "pairingRequest", "pairingRequestResponse", "receipt", "receiptList", "uploadStatus",
+            ),
             schemas,
         )
     }
@@ -38,19 +46,28 @@ class WireFixtureTest {
             val schema = root["schema"]!!.jsonPrimitive.content
             for (c in root["valid"]!!.jsonArray.cases()) {
                 try {
-                    WireJson.decode(schema, c.second)
+                    decode(schema, c.second)
                 } catch (e: Exception) {
                     fail("$schema should accept '${c.first}': ${e.message}")
                 }
             }
             for (c in root["invalid"]!!.jsonArray.cases()) {
                 try {
-                    WireJson.decode(schema, c.second)
+                    decode(schema, c.second)
                     fail("$schema should reject '${c.first}'")
                 } catch (e: IllegalArgumentException) {
                     // expected: serialization errors extend IllegalArgumentException
                 }
             }
+        }
+    }
+
+    private fun decode(schema: String, value: JsonElement) {
+        if (schema == "pairingQr") {
+            val link = WireJson.json.decodeFromString<String>(value.toString())
+            require(PairingQrParser.parse(link) is QrParse.Ok)
+        } else {
+            WireJson.decode(schema, value)
         }
     }
 

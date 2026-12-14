@@ -21,7 +21,7 @@ sealed interface QrParse {
 }
 
 object PairingQrParser {
-    private val FP_RE = Regex("^[0-9a-f]{64}$")
+    private val FP_RE = Regex("^(?:[0-9a-f]{64}|[0-9a-f]{2}(?::[0-9a-f]{2}){31})$")
     private val IPV4_RE = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
     private val HOSTNAME_RE = Regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
 
@@ -33,29 +33,38 @@ object PairingQrParser {
         } catch (_: Exception) {
             return QrParse.Bad("This is not a pairing code.")
         }
-        if (uri.scheme != "backuppair") return QrParse.Bad("This is not a backup pairing code.")
+        if (uri.scheme != "backuppair" || uri.rawUserInfo != null || uri.rawFragment != null ||
+            !uri.rawPath.isNullOrEmpty()
+        ) return QrParse.Bad("This is not a backup pairing code.")
 
         val host = uri.host?.lowercase() ?: return QrParse.Bad("The pairing code has no PC address.")
         val port = uri.port
-        if (port !in 1..65535) return QrParse.Bad("The pairing code has an invalid port.")
+        if (port !in 1..65535 || uri.rawAuthority.substringAfter(':').length > 5) {
+            return QrParse.Bad("The pairing code has an invalid port.")
+        }
         if (!isLocalNetworkHost(host)) {
             return QrParse.Bad("Pairing is only allowed with a PC on your local network.")
         }
 
+        if (uri.rawQuery?.count { it == '&' } != 1) return QrParse.Bad("The pairing code is incomplete.")
         val params = parseQuery(uri.rawQuery)
-        val fp = params["fp"]?.replace(":", "")?.lowercase().orEmpty()
+        val fp = params["fp"]?.lowercase().orEmpty()
         if (!FP_RE.matches(fp)) return QrParse.Bad("The pairing code has an invalid certificate fingerprint.")
         val nonce = params["n"].orEmpty()
-        if (nonce.length !in 16..256) return QrParse.Bad("The pairing code is incomplete.")
+        if (nonce.length !in 16..256 || nonce.any { it.code !in 33..126 }) {
+            return QrParse.Bad("The pairing code is incomplete.")
+        }
 
-        return QrParse.Ok(PairingQr(host, port, fp, nonce))
+        return QrParse.Ok(PairingQr(host, port, fp.replace(":", ""), nonce))
     }
 
     /** Private (RFC 1918), link-local and loopback IPv4, or an mDNS `.local` name. Public hosts are refused. */
     internal fun isLocalNetworkHost(host: String): Boolean {
         val m = IPV4_RE.matchEntire(host)
         if (m != null) {
-            val o = m.groupValues.drop(1).map { it.toInt() }
+            val parts = m.groupValues.drop(1)
+            if (parts.any { it.length > 1 && it.startsWith('0') }) return false
+            val o = parts.map { it.toInt() }
             if (o.any { it !in 0..255 }) return false
             return when {
                 o[0] == 10 -> true

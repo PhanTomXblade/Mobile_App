@@ -2,6 +2,8 @@ package com.backup.mobile.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -11,6 +13,8 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -33,7 +37,7 @@ import com.backup.mobile.ui.icons.GalleryIcons
 import com.backup.mobile.ui.theme.LocalBackupColors
 
 /** Cloud-style status sheet opened from the gallery top bar or status card. */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun CloudStatusSheet(
     state: GalleryUiState,
@@ -56,6 +60,7 @@ fun CloudStatusSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -98,7 +103,7 @@ fun CloudStatusSheet(
 
             // Cloud library coverage bar
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
@@ -121,10 +126,10 @@ fun CloudStatusSheet(
                         .clip(RoundedCornerShape(4.dp)),
                 )
                 Text(
-                    text = if (state.settings.pcOnline) {
-                        "Connected to ${state.settings.destinationLabel} (simulated connector) • Max 2 concurrent uploads"
-                    } else {
-                        "${state.settings.destinationLabel} is offline — queued files will resume automatically"
+                    text = when {
+                        state.pairedPc == null -> "Pair a PC in Settings"
+                        state.connection == ConnectionStatus.UNREACHABLE -> "Waiting for ${state.settings.destinationLabel} to reconnect"
+                        else -> "Destination · ${state.settings.destinationLabel}"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -144,7 +149,7 @@ fun CloudStatusSheet(
                 Column(Modifier.weight(1f).padding(end = 12.dp)) {
                     Text("Auto-backup", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        text = "Automatically upload ${state.settings.scope.label.lowercase()} when on Wi-Fi",
+                        text = "Automatically upload ${state.settings.scope.label.lowercase()}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -156,15 +161,16 @@ fun CloudStatusSheet(
             }
 
             // Primary cloud action buttons
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 when (summary.state) {
                     CloudBannerState.UPLOADING -> {
                         FilledTonalButton(
                             onClick = { onPauseAll(); onDismiss() },
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                            modifier = Modifier.heightIn(min = 48.dp),
                         ) {
                             Text("Pause uploads")
                         }
@@ -172,7 +178,7 @@ fun CloudStatusSheet(
                     CloudBannerState.PAUSED -> {
                         Button(
                             onClick = { onResumeAll(); onDismiss() },
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                            modifier = Modifier.heightIn(min = 48.dp),
                         ) {
                             Text("Resume backup")
                         }
@@ -180,7 +186,7 @@ fun CloudStatusSheet(
                     CloudBannerState.NEEDS_ATTENTION -> {
                         Button(
                             onClick = { onRetryFailed(); onDismiss() },
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                            modifier = Modifier.heightIn(min = 48.dp),
                         ) {
                             Text("Retry failed")
                         }
@@ -188,7 +194,7 @@ fun CloudStatusSheet(
                     else -> {
                         Button(
                             onClick = { onBackUpAll(); onDismiss() },
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                            modifier = Modifier.heightIn(min = 48.dp),
                         ) {
                             Icon(GalleryIcons.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
@@ -198,7 +204,7 @@ fun CloudStatusSheet(
                 }
                 OutlinedButton(
                     onClick = { onDismiss(); onOpenQueue() },
-                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text("Upload queue")
                 }

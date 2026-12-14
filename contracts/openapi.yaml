@@ -1,0 +1,722 @@
+openapi: 3.1.0
+info:
+  title: Mobile backup connector
+  version: 2.0.0
+  description: |
+    The phone connects over HTTPS and checks the leaf certificate against the pairing QR.
+    The connector derives the device from the bearer token and scopes every operation to
+    its approved destination. A device cannot read another device's uploads or receipts.
+    The phone authorizes publication after comparing the digest and actual byte count.
+    Only a matching committed receipt confirms a backup.
+    Include Content-Length on JSON and binary requests. The JSON limit is 16384 bytes.
+servers:
+  - url: https://{host}:{port}/api/mobile/v2
+    variables:
+      host: { default: backup-pc.local }
+      port: { default: '8443' }
+security:
+  - deviceToken: []
+paths:
+  /pairing/request:
+    post:
+      operationId: requestPairing
+      summary: Present the one-time nonce from the PC pairing link
+      description: The connector prompts the person at the PC for approval. Use a fresh link after expiry.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PairingRequest' }
+      responses:
+        '201':
+          description: Pending approval. Protect the exchange secret until the request ends.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PairingRequestResponse' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '410': { $ref: '#/components/responses/Expired' }
+        '429': { $ref: '#/components/responses/RateLimit' }
+        default: { $ref: '#/components/responses/Error' }
+  /pairing/exchange:
+    post:
+      operationId: exchangePairing
+      summary: Poll for local approval and exchange the secret for a device token
+      description: Retry a pending exchange with the same secret until expires_at. Restart pairing if the token response is lost.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PairingExchangeRequest' }
+      responses:
+        '200':
+          description: Approved. Keep the token in the phone's protected credential store.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PairingExchangeResult' }
+        '202': { description: Awaiting approval }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '403':
+          description: Approval declined or exchange secret refused
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/Expired' }
+        '429': { $ref: '#/components/responses/RateLimit' }
+        default: { $ref: '#/components/responses/Error' }
+  /health:
+    get:
+      operationId: getHealth
+      summary: Check reachability and the active pairing
+      responses:
+        '200':
+          description: The phone checks both identifiers against its stored pairing.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HealthResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        default: { $ref: '#/components/responses/Error' }
+  /connection:
+    get:
+      operationId: connection
+      summary: Check the active destination and negotiate sealed-sha256-v1
+      responses:
+        '200':
+          description: Require matching device and destination and a running receiver
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [device_id, destination_id, pc_name, destination_label, receiver_state, free_bytes, capabilities]
+                properties:
+                  device_id: { type: string }
+                  destination_id: { type: string }
+                  pc_name: { type: string }
+                  destination_label: { type: string }
+                  receiver_state: { enum: [RUNNING, UNAVAILABLE, PAUSED] }
+                  free_bytes: { $ref: '#/components/schemas/ByteCount' }
+                  capabilities: { type: array, items: { type: string }, contains: { const: sealed-sha256-v1 } }
+        default: { $ref: '#/components/responses/Error' }
+  /files:
+    servers: [{ url: /tus/mobile/v2 }]
+    options:
+      security: []
+      operationId: getTusCapabilities
+      summary: Discover the supported tus version and extensions
+      responses:
+        '204': { $ref: '#/components/responses/TusCapabilities' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createUpload
+      summary: Create a resumable tus upload
+      description: |
+        Send an empty body. Persist the operation UUID before creation and reuse it
+        at commit. A replay with the same owner, destination, key, length and filename
+        returns the same upload. Treat the filename as a display name. The connector
+        chooses the path under the approved root.
+      parameters:
+        - $ref: '#/components/parameters/TusResumable'
+        - $ref: '#/components/parameters/OperationKey'
+        - name: Upload-Length
+          in: header
+          required: true
+          schema: { $ref: '#/components/schemas/ByteCount' }
+        - name: Upload-Metadata
+          in: header
+          required: true
+          description: Send filename (1 to 512 characters) and destination_id (UUID) once each, using base64-encoded UTF-8 values. An optional media_date carries the capture or added date as YYYY-MM-DD. When the connection advertises album-folders-v1, album may carry a single UTF-8 album label (1 to 255 UTF-16 units, Base64 encoded, no separators or control characters). The connector chooses a safe folder and stores it with the upload. Reuse the same metadata on retry.
+          schema: { type: string }
+          example: 'filename YS5qcGc=,destination_id MDQ4ODk0ZTktZGQ0OC00YzYwLTllOWEtNzAwNzUyZDFhNTAw'
+      responses:
+        '201':
+          description: Created or replayed. Accept only an upload URL on the same HTTPS origin.
+          headers:
+            Location:
+              required: true
+              schema: { type: string, format: uri-reference }
+              example: /tus/mobile/v2/files/048894e9-dd48-4c60-9e9a-700752d1a500
+            Tus-Resumable: { $ref: '#/components/headers/TusResumable' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/TusVersion' }
+        '507': { $ref: '#/components/responses/Full' }
+        default: { $ref: '#/components/responses/Error' }
+  /files/{id}:
+    servers: [{ url: /tus/mobile/v2 }]
+    parameters:
+      - $ref: '#/components/parameters/ObjectId'
+    options:
+      operationId: getUploadTusCapabilities
+      summary: Discover the supported tus version and extensions for an upload URL
+      responses:
+        '204': { $ref: '#/components/responses/TusCapabilities' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        default: { $ref: '#/components/responses/Error' }
+    head:
+      operationId: getOffset
+      summary: Read the authoritative resume position after a restart or lost response
+      parameters:
+        - $ref: '#/components/parameters/TusResumable'
+      responses:
+        '200': { $ref: '#/components/responses/Offset' }
+        '401': { description: Pair again }
+        '403': { description: Access denied }
+        '404': { description: Upload unavailable }
+        '410': { description: Start a new upload }
+        '412': { description: Check Tus-Resumable }
+        default: { description: Failed to read offset. Retry HEAD before sending more data. }
+    patch:
+      operationId: appendBytes
+      summary: Write at the current durable offset
+      description: |
+        Send up to 4194304 bytes per request. Repeat HEAD on a lost reply or offset
+        conflict. At full length the connector seals the upload for disk readback.
+      parameters:
+        - $ref: '#/components/parameters/TusResumable'
+        - name: Upload-Offset
+          in: header
+          required: true
+          schema: { $ref: '#/components/schemas/ByteCount' }
+      requestBody:
+        required: true
+        content:
+          application/offset+octet-stream:
+            schema: { type: string, format: binary, maxLength: 4194304 }
+      responses:
+        '204':
+          description: Data persisted
+          headers:
+            Upload-Offset: { $ref: '#/components/headers/Offset' }
+            Tus-Resumable: { $ref: '#/components/headers/TusResumable' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '410': { $ref: '#/components/responses/Expired' }
+        '412': { $ref: '#/components/responses/TusVersion' }
+        '413':
+          description: Reduce the request size or check the remaining bytes.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '415':
+          description: Send application/offset+octet-stream.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '507': { $ref: '#/components/responses/Full' }
+        default: { $ref: '#/components/responses/Error' }
+    delete:
+      operationId: cancelUpload
+      summary: Cancel an unfinished upload
+      description: Published media survives cancellation. If a commit could have succeeded, recover the receipt by replaying the commit.
+      parameters:
+        - $ref: '#/components/parameters/TusResumable'
+      responses:
+        '204':
+          description: Upload cancelled
+          headers:
+            Tus-Resumable: { $ref: '#/components/headers/TusResumable' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '410': { $ref: '#/components/responses/Expired' }
+        '412': { $ref: '#/components/responses/TusVersion' }
+        default: { $ref: '#/components/responses/Error' }
+  /uploads/{id}/status:
+    parameters:
+      - $ref: '#/components/parameters/ObjectId'
+    get:
+      operationId: getUpload
+      summary: Check upload state and obtain its seal
+      responses:
+        '200':
+          description: Current state for this device and destination
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UploadStatus' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/Expired' }
+        default: { $ref: '#/components/responses/Error' }
+  /uploads/{id}/digest:
+    get:
+      operationId: getDigest
+      summary: Obtain the whole-file SHA-256 calculated from the sealed file on disk
+      description: Repeat polls reuse the saved result for this seal. Compare all identity fields, digest and byte count before commit.
+      parameters:
+        - $ref: '#/components/parameters/ObjectId'
+        - name: If-Match
+          in: header
+          required: true
+          description: Quoted sealed_version from upload status
+          schema: { type: string, pattern: '^"[^"]{1,128}"$' }
+          example: '"v9"'
+      responses:
+        '200':
+          description: Disk readback finished
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DigestResponse' }
+        '202':
+          description: Hash pending. Poll again using the same seal.
+          headers:
+            Retry-After:
+              schema: { type: integer, minimum: 1 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '410': { $ref: '#/components/responses/Expired' }
+        '412': { $ref: '#/components/responses/StaleSeal' }
+        default: { $ref: '#/components/responses/Error' }
+  /uploads/{id}/commit:
+    post:
+      operationId: commitUpload
+      summary: Authorize publication after the phone verifies the disk digest
+      description: |
+        The connector checks the seal, destination, digest and byte count, publishes
+        without replacing existing files and persists the receipt. Replay the same
+        key and body if a reply is lost. Match the owner, destination, operation,
+        upload, seal, hash and length before recording success locally.
+      parameters:
+        - $ref: '#/components/parameters/ObjectId'
+        - $ref: '#/components/parameters/OperationKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CommitRequest' }
+      responses:
+        '201': { $ref: '#/components/responses/Receipt' }
+        '200': { $ref: '#/components/responses/Receipt' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '410': { $ref: '#/components/responses/Expired' }
+        '412': { $ref: '#/components/responses/StaleSeal' }
+        '507': { $ref: '#/components/responses/Full' }
+        default: { $ref: '#/components/responses/Error' }
+  /receipts:
+    get:
+      operationId: listReceipts
+      summary: Import active receipts for the authenticated device and destination
+      description: Check each receipt's scope, de-duplicate by receipt_id and continue until next_cursor is null.
+      parameters:
+        - name: after
+          in: query
+          description: Omit for the first page. For later pages supply the previous next_cursor.
+          schema: { $ref: '#/components/schemas/Id' }
+      responses:
+        '200':
+          description: Up to 25 receipts
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReceiptList' }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        default: { $ref: '#/components/responses/Error' }
+  /receipts/check:
+    post:
+      operationId: checkReceipts
+      summary: Identify files that need hashing before a skip
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [destination_id, receipt_ids]
+              properties:
+                destination_id: { type: string, format: uuid }
+                receipt_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items: { type: string, format: uuid }
+      responses:
+        '200': { description: "Each results entry reports receipt_id and status of needs_hash, missing or unavailable" }
+        default: { $ref: '#/components/responses/Error' }
+  /operations/{id}:
+    get:
+      parameters: [{ $ref: '#/components/parameters/ObjectId' }]
+      responses:
+        '200': { $ref: '#/components/responses/Receipt' }
+        '202': { description: Publication pending }
+        default: { $ref: '#/components/responses/Error' }
+  /receipts/{id}/verify:
+    post:
+      operationId: verifyReceipt
+      parameters: [{ $ref: '#/components/parameters/ObjectId' }]
+      requestBody: { $ref: '#/components/requestBodies/Verification' }
+      responses:
+        '200':
+          description: Use the proof within 60 seconds to confirm or retire
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [evidence_id, valid]
+                properties:
+                  evidence_id: { type: string, format: uuid }
+                  valid: { type: boolean }
+        default: { $ref: '#/components/responses/Error' }
+  /receipts/{id}/confirm:
+    post:
+      operationId: confirmReceipt
+      parameters: [{ $ref: '#/components/parameters/ObjectId' }]
+      requestBody: { $ref: '#/components/requestBodies/Decision' }
+      responses:
+        '200': { $ref: '#/components/responses/Receipt' }
+        default: { $ref: '#/components/responses/Error' }
+  /receipts/{id}/retire:
+    post:
+      operationId: retireReceipt
+      parameters: [{ $ref: '#/components/parameters/ObjectId' }]
+      requestBody: { $ref: '#/components/requestBodies/Decision' }
+      responses:
+        '204': { description: Retired the stale mapping and preserved the media }
+        default: { $ref: '#/components/responses/Error' }
+components:
+  requestBodies:
+    Verification:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [destination_id, file_version]
+            properties:
+              destination_id: { type: string, format: uuid }
+              file_version: { type: string }
+    Decision:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [destination_id, file_version, evidence_id]
+            properties:
+              destination_id: { type: string, format: uuid }
+              file_version: { type: string }
+              evidence_id: { type: string, format: uuid }
+  securitySchemes:
+    deviceToken:
+      type: http
+      scheme: bearer
+      description: Opaque device token issued after local approval
+  parameters:
+    ObjectId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    OperationKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: One client-generated operation_id shared by creation, commit and their retries
+      schema: { type: string, format: uuid }
+    TusResumable:
+      name: Tus-Resumable
+      in: header
+      required: true
+      schema: { type: string, const: '1.0.0' }
+  headers:
+    TusResumable:
+      required: true
+      schema: { type: string, const: '1.0.0' }
+    Offset:
+      required: true
+      description: Durable byte count accepted by the connector
+      schema: { $ref: '#/components/schemas/ByteCount' }
+  responses:
+    TusCapabilities:
+      description: Supported versions and extensions
+      headers:
+        Tus-Resumable: { $ref: '#/components/headers/TusResumable' }
+        Tus-Version:
+          required: true
+          schema: { type: string, const: '1.0.0' }
+        Tus-Extension:
+          required: true
+          schema: { type: string, const: 'creation,termination' }
+    Offset:
+      description: Current durable offset and original length
+      headers:
+        Tus-Resumable: { $ref: '#/components/headers/TusResumable' }
+        Upload-Offset: { $ref: '#/components/headers/Offset' }
+        Upload-Length:
+          required: true
+          schema: { $ref: '#/components/schemas/ByteCount' }
+    Receipt:
+      description: Committed receipt for this device, destination and operation
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Receipt' }
+    Invalid:
+      description: Malformed input. Check the headers, body and identifiers.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    Unauthorized:
+      description: Missing or revoked device token. Pair again.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    Forbidden:
+      description: Access denied. Check the pairing and active destination.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    NotFound:
+      description: No matching object for this device and destination
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    Conflict:
+      description: Check current state. Use HEAD for offset conflicts. Stop on a conflicting operation or checksum.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    Expired:
+      description: This resource has expired or was retired. Start a new operation if still needed.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    TusVersion:
+      description: Check Tus-Resumable. This connector supports 1.0.0.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    StaleSeal:
+      description: Refresh upload status and repeat verification before authorizing publication.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    RateLimit:
+      description: Back off before retrying.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    Unavailable:
+      description: Check the approved folder and retry later.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    Full:
+      description: Free space on the PC and retry.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    Error:
+      description: Connector error. Reconcile ambiguous writes before retrying.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+  schemas:
+    Id:
+      type: string
+      minLength: 1
+      maxLength: 128
+    NullableId:
+      anyOf:
+        - $ref: '#/components/schemas/Id'
+        - type: 'null'
+    ByteCount:
+      type: integer
+      minimum: 0
+      maximum: 9007199254740991
+      description: Exact nonnegative integer shared by JavaScript and Kotlin. Encode JSON byte counts as unquoted decimal integers.
+    Sha256:
+      type: string
+      pattern: '^[0-9a-f]{64}$'
+    UtcTime:
+      type: string
+      format: date-time
+      pattern: '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$'
+    Secret:
+      type: string
+      minLength: 16
+      maxLength: 256
+    PairingQr:
+      description: |
+        Out-of-band pairing URI displayed on the PC. Use a private, link-local or
+        loopback IPv4 address without leading zeroes, or an mDNS .local hostname,
+        and port 1 through 65535. Supply exactly one fp (SHA-256 over the DER leaf
+        certificate, hex with optional colon separators) and one n (one-time nonce,
+        16 through 256 printable non-space ASCII characters after query decoding).
+        The authority has no credentials. Omit any path and fragment.
+      type: string
+      format: uri
+      maxLength: 512
+      pattern: '^backuppair://[a-zA-Z0-9.-]+:\d{1,5}\?[^&#\s]+&[^&#\s]+$'
+      examples:
+        - backuppair://192.168.1.25:8443?fp=abababababababababababababababababababababababababababababababab&n=QrNonce-Test_123456
+    PairingRequest:
+      type: object
+      additionalProperties: false
+      required: [nonce, device_name, client_version]
+      properties:
+        nonce: { $ref: '#/components/schemas/Secret' }
+        device_name: { type: string, minLength: 1, maxLength: 64 }
+        client_version: { type: string, minLength: 1, maxLength: 32 }
+    PairingRequestResponse:
+      type: object
+      additionalProperties: false
+      required: [request_id, exchange_secret, expires_at]
+      properties:
+        request_id: { $ref: '#/components/schemas/Id' }
+        exchange_secret: { $ref: '#/components/schemas/Secret' }
+        expires_at: { $ref: '#/components/schemas/UtcTime' }
+    PairingExchangeRequest:
+      type: object
+      additionalProperties: false
+      required: [request_id, exchange_secret]
+      properties:
+        request_id: { type: string, format: uuid }
+        exchange_secret: { $ref: '#/components/schemas/Secret' }
+    PairingExchangeResult:
+      type: object
+      additionalProperties: false
+      required: [device_id, device_token, pc_name, destination_id]
+      properties:
+        device_id: { $ref: '#/components/schemas/Id' }
+        device_token: { type: string, minLength: 32, maxLength: 512 }
+        pc_name: { type: string, minLength: 1, maxLength: 64 }
+        destination_id: { $ref: '#/components/schemas/Id' }
+    HealthResponse:
+      type: object
+      additionalProperties: false
+      required: [device_id, destination_id, pc_name]
+      properties:
+        device_id: { $ref: '#/components/schemas/Id' }
+        destination_id: { $ref: '#/components/schemas/Id' }
+        pc_name: { type: string, minLength: 1, maxLength: 64 }
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error: { type: string, minLength: 1, maxLength: 128 }
+    UploadStatus:
+      description: |
+        durable_offset cannot exceed upload_length. SEALED through COMMITTED
+        require a full offset and the sealed_version. A receipt_id is present only
+        in COMMITTED, which also requires operation_id and no error.
+      type: object
+      additionalProperties: false
+      required: [upload_id, state, destination_id, upload_length, durable_offset]
+      properties:
+        upload_id: { $ref: '#/components/schemas/Id' }
+        state:
+          type: string
+          enum: [RECEIVING, SEALED, HASH_PENDING, HASHING, HASH_READY, COMMITTING, COMMITTED, FAILED, EXPIRED]
+        destination_id: { $ref: '#/components/schemas/Id' }
+        upload_length: { $ref: '#/components/schemas/ByteCount' }
+        durable_offset: { $ref: '#/components/schemas/ByteCount' }
+        sealed_version: { $ref: '#/components/schemas/NullableId' }
+        receipt_id: { $ref: '#/components/schemas/NullableId' }
+        operation_id: { $ref: '#/components/schemas/NullableId' }
+        error: { type: [string, 'null'], maxLength: 128 }
+      allOf:
+        - if:
+            properties:
+              state: { const: RECEIVING }
+          then:
+            properties:
+              sealed_version: { type: 'null' }
+        - if:
+            properties:
+              state: { enum: [SEALED, HASH_PENDING, HASHING, HASH_READY, COMMITTING, COMMITTED] }
+          then:
+            required: [sealed_version]
+            properties:
+              sealed_version: { type: string }
+        - if:
+            properties:
+              state: { const: COMMITTED }
+          then:
+            required: [receipt_id, operation_id]
+            properties:
+              receipt_id: { type: string }
+              operation_id: { type: string }
+              error: { type: 'null' }
+          else:
+            properties:
+              receipt_id: { type: 'null' }
+    DigestResponse:
+      type: object
+      additionalProperties: false
+      required: [upload_id, device_id, destination_id, sealed_version, algorithm, byte_length, sha256]
+      properties:
+        upload_id: { $ref: '#/components/schemas/Id' }
+        device_id: { $ref: '#/components/schemas/Id' }
+        destination_id: { $ref: '#/components/schemas/Id' }
+        sealed_version: { $ref: '#/components/schemas/Id' }
+        algorithm: { type: string, const: sha256 }
+        byte_length: { $ref: '#/components/schemas/ByteCount' }
+        sha256: { $ref: '#/components/schemas/Sha256' }
+    CommitRequest:
+      type: object
+      additionalProperties: false
+      required: [destination_id, sealed_version, source_sha256, byte_length]
+      properties:
+        destination_id: { $ref: '#/components/schemas/Id' }
+        sealed_version: { $ref: '#/components/schemas/Id' }
+        source_sha256: { $ref: '#/components/schemas/Sha256' }
+        byte_length: { $ref: '#/components/schemas/ByteCount' }
+    Receipt:
+      type: object
+      additionalProperties: false
+      required:
+        - receipt_id
+        - device_id
+        - destination_id
+        - operation_id
+        - upload_id
+        - sealed_version
+        - file_version
+        - sha256
+        - byte_length
+        - verification_method
+        - relative_path
+        - published_at
+        - state
+      properties:
+        receipt_id: { $ref: '#/components/schemas/Id' }
+        device_id: { $ref: '#/components/schemas/Id' }
+        destination_id: { $ref: '#/components/schemas/Id' }
+        operation_id: { $ref: '#/components/schemas/Id' }
+        upload_id: { $ref: '#/components/schemas/Id' }
+        sealed_version: { $ref: '#/components/schemas/Id' }
+        file_version: { $ref: '#/components/schemas/Id' }
+        sha256: { $ref: '#/components/schemas/Sha256' }
+        byte_length: { $ref: '#/components/schemas/ByteCount' }
+        verification_method: { type: string, const: pc_sha256_v1 }
+        relative_path:
+          type: string
+          minLength: 1
+          maxLength: 1024
+          pattern: '^(?!.*(?:^|/)\.{1,2}(?:/|$))[^/\\:\x00-\x1f]+(?:/[^/\\:\x00-\x1f]+)*$'
+          description: Display path under the approved root. Use receipt_id to address the file.
+        published_at: { $ref: '#/components/schemas/UtcTime' }
+        state: { type: string, const: COMMITTED }
+    ReceiptList:
+      type: object
+      additionalProperties: false
+      required: [receipts, next_cursor]
+      properties:
+        receipts:
+          type: array
+          maxItems: 25
+          items: { $ref: '#/components/schemas/Receipt' }
+        next_cursor: { $ref: '#/components/schemas/NullableId' }

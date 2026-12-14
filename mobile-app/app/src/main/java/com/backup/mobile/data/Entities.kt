@@ -4,6 +4,7 @@ import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import com.backup.mobile.pairing.PinnedTls
 
 /** One row per (target, media item, source version). Room is authoritative for phone state. */
 @Entity(
@@ -25,11 +26,14 @@ data class QueueItemEntity(
     @ColumnInfo(name = "offset_hint") val offsetHint: Long = 0,
     @ColumnInfo(name = "sealed_version") val sealedVersion: String? = null,
     @ColumnInfo(name = "block_reason") val blockReason: String? = null,
+    @ColumnInfo(name = "content_uri") val contentUri: String? = null,
+    @ColumnInfo(name = "receipt_id") val receiptId: String? = null,
+    @ColumnInfo(defaultValue = "0") val automatic: Boolean = false,
     @ColumnInfo(name = "updated_at") val updatedAt: Long,
 )
 
 /**
- * The one PC this phone is paired with. The auth token is NOT stored here: it lives encrypted
+ * One trusted PC. The auth token is NOT stored here: it lives encrypted
  * under an Android Keystore key (see pairing/TokenVault). [certSha256] is the pinned leaf-certificate digest.
  */
 @Entity(tableName = "paired_pc")
@@ -42,12 +46,20 @@ data class PairedPcEntity(
     @ColumnInfo(name = "destination_id") val destinationId: String,
     @ColumnInfo(name = "paired_at") val pairedAt: Long,
     @ColumnInfo(name = "last_seen_at") val lastSeenAt: Long? = null,
-)
+) {
+    // Bind each queue and imported receipt to this PC, account and approved destination.
+    val targetId: String get() = PinnedTls.sha256Hex(
+        "$certSha256:${deviceId.length}:$deviceId:$destinationId".toByteArray(),
+    )
+}
 
 /** Receipt-backed outcome. Unique receipt id means a replayed receipt cannot add a second entry. */
 @Entity(
     tableName = "history",
-    indices = [Index(value = ["receipt_id"], unique = true)],
+    indices = [
+        Index(value = ["target_id", "receipt_id"], unique = true),
+        Index(value = ["target_id", "sha256", "size_bytes"]),
+    ],
 )
 data class HistoryEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -56,5 +68,8 @@ data class HistoryEntity(
     @ColumnInfo(name = "size_bytes") val sizeBytes: Long,
     @ColumnInfo(name = "destination_label") val destinationLabel: String,
     val outcome: String,
+    @ColumnInfo(name = "target_id") val targetId: String? = null,
+    val sha256: String? = null,
+    @ColumnInfo(name = "receipt_json") val receiptJson: String? = null,
     @ColumnInfo(name = "completed_at") val completedAt: Long,
 )

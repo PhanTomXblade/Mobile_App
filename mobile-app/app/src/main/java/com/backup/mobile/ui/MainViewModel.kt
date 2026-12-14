@@ -1,15 +1,22 @@
 package com.backup.mobile.ui
 
 import android.app.Application
-import android.content.Context
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import androidx.room.Room
 import com.backup.mobile.data.AppDatabase
 import com.backup.mobile.data.BackupRepository
 import com.backup.mobile.data.CancelResult
-import com.backup.mobile.data.FakeReceiverAdapter
+import com.backup.mobile.data.UploadMode
+import com.backup.mobile.data.BackupWork
+import com.backup.mobile.data.ConnectorClient
+import com.backup.mobile.data.HistoryEntity
+import com.backup.mobile.data.TransferSpeedSnapshot
+import com.backup.mobile.data.TransferSpeedTracker
+import com.backup.mobile.pairing.PcDiscovery
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.backup.mobile.data.GalleryAccessLevel
 import com.backup.mobile.data.GalleryItem
 import com.backup.mobile.data.MediaStoreGallerySource
@@ -23,8 +30,6 @@ import com.backup.mobile.pairing.QrParse
 import com.backup.mobile.pairing.Reachability
 import com.backup.mobile.pairing.TokenVault
 import com.backup.mobile.data.PairedPcEntity
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -34,17 +39,18 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 
 /** Persisted cloud backup preferences (survives app restarts). */
 data class BackupSettings(
     val autoBackupEnabled: Boolean = false,
     val wifiOnly: Boolean = true,
+    val includePhotos: Boolean = true,
+    val includeVideos: Boolean = true,
     val chargingOnly: Boolean = false,
     val scope: BackupScope = BackupScope.FULL_GALLERY,
-    val pcOnline: Boolean = true,
-    val destinationLabel: String = "Home PC",
+    val destinationLabel: String = "your PC",
+    val uploadMode: UploadMode = UploadMode.BALANCED,
+    val autoChoices: Map<String, Boolean> = emptyMap(),
 )
 
 /** Progress of a pairing attempt, shown in Settings. */
@@ -80,6 +86,7 @@ data class GalleryUiState(
         autoBackupEnabled = false,
     ),
     val settings: BackupSettings = BackupSettings(),
+    val itemSpeeds: Map<Long, Long> = emptyMap(),
     val viewerMediaId: String? = null,
     val snackbarMessage: String? = null,
 ) {
@@ -90,36 +97,42 @@ data class GalleryUiState(
 /** UI reads Room-backed Flows and submits intents; it never owns durable backup state. */
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
-        private const val PREFS_NAME = "backup_cloud_prefs"
-        private const val KEY_AUTO_BACKUP = "auto_backup"
+        private const val SELECTED_PC = "selected_pc"
         private const val KEY_WIFI_ONLY = "wifi_only"
         private const val KEY_CHARGING_ONLY = "charging_only"
         private const val KEY_SCOPE = "scope"
         private const val KEY_NEW_ONLY_CUTOFF = "new_only_cutoff_ms"
-        private const val KEY_PC_ONLINE = "pc_online"
-        private const val TARGET_ID = "pc-1"
-        private const val MAX_CONCURRENT_TRANSFERS = 2
     }
 
-    private val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val db = Room.databaseBuilder(app, AppDatabase::class.java, "backup.db")
-        .addMigrations(AppDatabase.MIGRATION_1_2)
-        .build()
-    private val receiver = FakeReceiverAdapter(stepDelayMs = 260L)
-    private val repo = BackupRepository(db, receiver)
-    private val pairingRepo = PairingRepository(db, TokenVault(app), PairingClient())
+    private val work = BackupWork(app)
+    private val prefs = work.prefs
+    private val db = AppDatabase.open(app)
+    private val repo = BackupRepository(db)
+    private val vault = TokenVault(app)
+    private val pairingRepo = PairingRepository(db, vault, PairingClient(), PcDiscovery(app))
     private val clientVersion = runCatching {
         app.packageManager.getPackageInfo(app.packageName, 0).versionName
-    }.getOrNull() ?: "0.1.0"
+    }.getOrNull() ?: "0.2.0"
     private var pairingJob: Job? = null
     private val _pairingState = MutableStateFlow<PairingUiState>(PairingUiState.Idle)
-    private val _connection = MutableStateFlow(ConnectionStatus.UNKNOWN)
-    val pairedPc: StateFlow<PairedPcEntity?> =
-        pairingRepo.pairedPc.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    private val connections = MutableStateFlow<Map<String, ConnectionStatus>>(emptyMap())
+    private val selectedTarget = MutableStateFlow(prefs.getString(SELECTED_PC, null))
+    val computers = db.pairedPcDao().observeAll().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val pairedPc = combine(computers, selectedTarget) { pcs, selected ->
+        pcs.firstOrNull { it.targetId == selected } ?: pcs.firstOrNull()
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    fun selectPc(target: String) {
+        prefs.edit().putString(SELECTED_PC, target).apply()
+        selectedTarget.value = target
+    }
+
+    data class ManualRequest(val items: List<GalleryItem>, val pcs: List<PairedPcEntity>, val selected: String)
+    val manualRequest = MutableStateFlow<ManualRequest?>(null)
     val mediaSource = MediaStoreGallerySource(app)
 
-    val queue = repo.queue.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
-    val history = repo.history.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val queue = repo.queue.combine(pairedPc) { rows, pc -> rows.filter { it.targetId == pc?.targetId } }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val history = repo.history.combine(pairedPc) { rows, pc -> rows.filter { it.targetId == pc?.targetId } }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     private val _accessLevel = MutableStateFlow(mediaSource.checkAccessLevel())
     private val _isLoadingGallery = MutableStateFlow(true)
@@ -131,9 +144,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     private val _settings = MutableStateFlow(loadSettings())
 
-    private val transferSemaphore = Semaphore(MAX_CONCURRENT_TRANSFERS)
-    private val activeJobs = ConcurrentHashMap<Long, Job>()
-    private var pumpJob: Job? = null
+    private var refreshJob: Job? = null
 
     private data class GalleryMeta(
         val accessLevel: GalleryAccessLevel,
@@ -169,8 +180,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         UiMeta(selected, settings, viewer, snackbar)
     }
 
-    private val pairingMetaFlow = combine(pairedPc, _pairingState, _connection) { pc, pairing, conn ->
-        Triple(pc, pairing, conn)
+    private data class PairingSnapshot(
+        val pc: PairedPcEntity?,
+        val pairing: PairingUiState,
+        val connection: ConnectionStatus,
+        val speed: TransferSpeedSnapshot,
+    )
+
+    private val pairingMetaFlow = combine(
+        pairedPc,
+        _pairingState,
+        connections,
+        TransferSpeedTracker.snapshot,
+    ) { pc, pairing, conn, speed ->
+        PairingSnapshot(pc, pairing, conn[pc?.targetId] ?: ConnectionStatus.UNKNOWN, speed)
     }
 
     val uiState: StateFlow<GalleryUiState> = combine(
@@ -180,20 +203,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         history,
         pairingMetaFlow,
     ) { g, u, queueRows, historyRows, pairingMeta ->
-        val (paired, pairing, connection) = pairingMeta
-        val settings = u.settings.copy(destinationLabel = paired?.pcName ?: u.settings.destinationLabel)
-        val allTiles = GalleryStateMapper.mapTiles(g.items, queueRows)
+        val (paired, pairing, connection, speed) = pairingMeta
+        val settings = u.settings.copy(
+            destinationLabel = paired?.pcName ?: u.settings.destinationLabel,
+            autoBackupEnabled = paired != null && (u.settings.autoChoices[paired.targetId] ?: work.autoEnabled(paired.targetId)),
+        )
+        val target = paired?.targetId
+        val scopedQueue = queueRows.filter { it.targetId == target }
+        val allTiles = GalleryStateMapper.mapTiles(g.items, scopedQueue, speed.byItemBytesPerSec)
         val filters = GalleryStateMapper.buildFilters(allTiles)
         val effectiveFilter = if (g.filter in filters) g.filter else GalleryFilter.All
         val filtered = GalleryStateMapper.applyFilter(allTiles, effectiveFilter)
         val sections = GalleryStateMapper.groupByDate(filtered)
         val summary = GalleryStateMapper.summarizeCloud(
             tiles = allTiles,
-            queue = queueRows,
-            history = historyRows,
-            pcOnline = settings.pcOnline,
+            queue = scopedQueue,
+            history = historyRows.filter { target != null && it.targetId == target },
+            pcOnline = connection != ConnectionStatus.UNREACHABLE,
             autoBackupEnabled = settings.autoBackupEnabled,
             destinationLabel = settings.destinationLabel,
+            speedBytesPerSec = scopedQueue.sumOf { speed.byItemBytesPerSec[it.id] ?: 0L },
         )
         GalleryUiState(
             pairedPc = paired,
@@ -208,8 +237,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             filters = filters,
             selectedFilter = effectiveFilter,
             selectedMediaIds = u.selectedIds,
-            cloudSummary = summary,
+            cloudSummary = when {
+                g.usingSamples -> summary.copy(
+                    state = CloudBannerState.EMPTY,
+                    title = "Sample gallery",
+                    subtitle = "Allow media access to back up your own files.",
+                )
+                paired == null -> summary.copy(
+                    state = CloudBannerState.EMPTY,
+                    title = "Pair your PC",
+                    subtitle = "Open Settings and scan the code on your PC to start backing up.",
+                )
+                else -> summary
+            },
             settings = settings,
+            itemSpeeds = speed.byItemBytesPerSec,
             viewerMediaId = u.viewerMediaId,
             snackbarMessage = u.snackbar,
         )
@@ -223,11 +265,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
 
     init {
-        receiver.offline = !_settings.value.pcOnline
+        refreshGallery()
         viewModelScope.launch {
-            repo.recoverAfterRestart()
-            refreshGallery()
-            pumpQueue()
+            db.pairedPcDao().current()?.let { pc ->
+                work.scheduleAuto(work.anyAuto())
+                work.request()
+            }
         }
         observeMediaChanges()
     }
@@ -254,7 +297,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun refreshGallery() {
-        viewModelScope.launch {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             val access = mediaSource.checkAccessLevel()
             _accessLevel.value = access
             if (access == GalleryAccessLevel.NOT_GRANTED) {
@@ -269,9 +313,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _usingSampleGallery.value = false
             _galleryItems.value = items
             _isLoadingGallery.value = false
-            if (_settings.value.autoBackupEnabled && _settings.value.pcOnline) {
-                enqueueAutoBackupCandidates(items)
-            }
+            if (work.anyAuto()) work.request(scan = true)
         }
     }
 
@@ -294,9 +336,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _usingSampleGallery.value = true
         _galleryItems.value = samples
         _isLoadingGallery.value = false
-        if (_settings.value.autoBackupEnabled && _settings.value.pcOnline) {
-            viewModelScope.launch { enqueueAutoBackupCandidates(samples) }
-        }
     }
 
     private fun sampleItem(
@@ -336,12 +375,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _pairingState.value = PairingUiState.Connecting
         pairingJob = viewModelScope.launch {
             try {
-                pairingRepo.pair(qr, deviceName, clientVersion) { pending ->
+                val pc = pairingRepo.pair(qr, deviceName, clientVersion) { pending ->
                     _pairingState.value = PairingUiState.WaitingForApproval(deviceName, pending.expiresAt)
                 }
                 _pairingState.value = PairingUiState.Idle
-                _connection.value = ConnectionStatus.REACHABLE
-                _snackbarMessage.value = "Paired with your PC."
+                selectPc(pc.targetId)
+                connections.value += pc.targetId to ConnectionStatus.REACHABLE
+                _snackbarMessage.value = "Paired with ${pc.pcName}."
+                work.scheduleAuto(work.anyAuto())
+                work.request(scan = true, replace = db.pairedPcDao().all().size == 1)
             } catch (e: PairingException) {
                 _pairingState.value = PairingUiState.Failed(e.message ?: "Pairing failed.")
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -367,23 +409,33 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun unpair() {
+        val pc = pairedPc.value ?: return
         viewModelScope.launch {
-            pairingRepo.unpair()
-            _connection.value = ConnectionStatus.UNKNOWN
-            _snackbarMessage.value = "This phone no longer trusts that PC."
+            db.queueDao().pauseAutomatic(pc.targetId)
+            pairingRepo.unpair(pc)
+            work.setAuto(pc.targetId, false)
+            _settings.value = _settings.value.copy(autoChoices = _settings.value.autoChoices - pc.targetId)
+            work.scheduleAuto(work.anyAuto())
+            connections.value -= pc.targetId
+            _snackbarMessage.value = "Forgot ${pc.pcName}. Other PCs are unchanged."
         }
     }
 
     fun checkConnection() {
-        if (pairedPc.value == null || _connection.value == ConnectionStatus.CHECKING) return
-        _connection.value = ConnectionStatus.CHECKING
+        val pc = pairedPc.value ?: return
+        if (connections.value[pc.targetId] == ConnectionStatus.CHECKING) return
+        connections.value += pc.targetId to ConnectionStatus.CHECKING
         viewModelScope.launch {
-            _connection.value = when (pairingRepo.checkConnection()) {
-                Reachability.REACHABLE -> ConnectionStatus.REACHABLE
+            val status = when (pairingRepo.checkConnection(pc)) {
+                Reachability.REACHABLE -> {
+                    work.request()
+                    ConnectionStatus.REACHABLE
+                }
                 Reachability.UNREACHABLE -> ConnectionStatus.UNREACHABLE
                 Reachability.CERT_CHANGED -> ConnectionStatus.CERT_CHANGED
                 Reachability.REVOKED_BY_PC -> ConnectionStatus.REVOKED_BY_PC
             }
+            connections.value += pc.targetId to status
         }
     }
 
@@ -431,12 +483,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val candidates = uiState.value.allTiles.filter { it.canBackUp }.map { it.item }
             if (candidates.isEmpty()) {
-                val resumed = repo.resumeAll() + repo.retryAllFailed()
-                if (resumed > 0) {
-                    pumpQueue()
-                } else {
-                    _snackbarMessage.value = "All gallery items are already backed up."
-                }
+                _snackbarMessage.value = "No new files to queue."
                 return@launch
             }
             enqueueItems(candidates)
@@ -461,149 +508,90 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { enqueueItems(listOf(item)) }
     }
 
-    private suspend fun enqueueAutoBackupCandidates(items: List<GalleryItem>) {
-        val scope = _settings.value.scope
-        val cutoff = prefs.getLong(KEY_NEW_ONLY_CUTOFF, 0L)
-        val filtered = if (scope == BackupScope.NEW_ONLY && cutoff > 0L) {
-            items.filter { it.dateTakenMillis >= cutoff }
-        } else {
-            items
-        }
-        val existingByKey = queue.value.associateBy { "${it.mediaId}|${it.sourceVersion}" }
-        val toEnqueue = filtered.filter { item ->
-            val row = existingByKey["${item.mediaId}|${item.sourceVersion}"]
-            row == null
-        }
-        if (toEnqueue.isNotEmpty()) {
-            enqueueItems(toEnqueue)
-        }
-    }
-
     private suspend fun enqueueItems(items: List<GalleryItem>) {
-        var added = 0
-        for (item in items) {
-            val existing = queue.value.firstOrNull {
-                it.mediaId == item.mediaId && it.sourceVersion == item.sourceVersion
-            }
-            if (existing != null) {
-                val phase = runCatching { Phase.valueOf(existing.phase) }.getOrNull()
-                if (phase == Phase.FAILED || phase == Phase.PAUSED || phase == Phase.WAITING_FOR_PC) {
-                    repo.resume(existing.id)
-                    added++
-                }
-                continue
-            }
-
-            val sha = if (item.isSample) {
-                deterministicSampleSha(item.mediaId, item.sourceVersion)
-            } else {
-                mediaSource.computeSha256(item.contentUri)
-                    ?: deterministicSampleSha(item.mediaId, item.sourceVersion)
-            }
-            val keyUuid = UUID.randomUUID().toString()
-            val rowId = repo.enqueue(
-                QueueItemEntity(
-                    targetId = TARGET_ID,
-                    mediaId = item.mediaId,
-                    sourceVersion = item.sourceVersion,
-                    displayName = item.displayName,
-                    sizeBytes = item.sizeBytes,
-                    phase = Phase.QUEUED.name,
-                    sourceSha256 = sha,
-                    createKey = "create-$keyUuid",
-                    commitKey = "commit-$keyUuid",
-                    updatedAt = System.currentTimeMillis(),
-                ),
-            )
-            if (rowId != -1L) added++
+        val pc = pairedPc.value
+        if (pc == null) {
+            _snackbarMessage.value = "Pair a PC in Settings to start backing up."
+            return
         }
-        if (added > 0) {
-            pumpQueue()
+        if (items.any { it.isSample }) {
+            _snackbarMessage.value = "These are preview items. Select files from your phone."
+            return
+        }
+        val request = ManualRequest(items, computers.value, pc.targetId)
+        if (request.pcs.size > 1) manualRequest.value = request
+        else submitManual(request, setOf(pc.targetId))
+    }
+
+    fun submitManual(request: ManualRequest, targets: Set<String>) {
+        manualRequest.value = null
+        val chosen = request.pcs.filter { it.targetId in targets }
+        if (chosen.isEmpty()) return
+        viewModelScope.launch {
+            for (pc in chosen) repo.enqueue(pc.targetId, request.items, automatic = false)
+            work.request(userInitiated = true)
         }
     }
 
-    private fun deterministicSampleSha(mediaId: String, version: String): String {
-        val hex = (mediaId + version).toByteArray().joinToString("") { "%02x".format(it) }
-        return (hex + "a1b2c3d4".repeat(16)).take(64)
-    }
-
-    /** Pumps the Room queue while respecting the fixed 2-concurrent-files transfer cap. */
-    private fun pumpQueue() {
-        if (pumpJob?.isActive == true) return
-        pumpJob = viewModelScope.launch {
-            while (true) {
-                val queued = repo.nextQueued(limit = 8)
-                val ready = queued.filter { !activeJobs.containsKey(it.id) }
-                if (ready.isEmpty()) break
-                for (row in ready) {
-                    val job = viewModelScope.launch {
-                        try {
-                            transferSemaphore.withPermit {
-                                repo.process(row.id)
-                            }
-                        } finally {
-                            activeJobs.remove(row.id)
-                            pumpQueue()
-                        }
+    fun verifyHistory(entry: HistoryEntity) {
+        val pc = pairedPc.value ?: return
+        viewModelScope.launch {
+            _snackbarMessage.value = "Checking the PC copy…"
+            try {
+                val verified = withContext(Dispatchers.IO) {
+                    val token = vault.load(pc.deviceId) ?: error("Missing token")
+                    val client = ConnectorClient(pc, token) {
+                        work.checkPolicy()
+                        check(db.pairedPcDao().find(pc.deviceId)?.targetId == pc.targetId)
                     }
-                    activeJobs[row.id] = job
+                    repo.verifyHistory(client, entry)
                 }
-                break
+                _snackbarMessage.value = if (verified) "PC copy verified." else "PC copy changed or missing. Back it up again."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _snackbarMessage.value = "Could not verify the copy. Check the PC connection."
             }
         }
     }
 
     fun pauseAll() {
-        viewModelScope.launch {
-            repo.pauseAll()
-            // Cancel in-flight upload coroutines cleanly (verifying/committing rows are untouched in DB).
-            val currentRows = queue.value.associateBy { it.id }
-            activeJobs.forEach { (id, job) ->
-                val phase = currentRows[id]?.let { runCatching { Phase.valueOf(it.phase) }.getOrNull() }
-                if (phase == null || phase == Phase.UPLOADING || phase == Phase.QUEUED || phase == Phase.PAUSED) {
-                    job.cancel()
-                }
-            }
-        }
+        val target = pairedPc.value?.targetId ?: return
+        viewModelScope.launch { repo.pauseAll(target) }
     }
 
     fun resumeAll() {
+        val target = pairedPc.value?.targetId ?: return
         viewModelScope.launch {
-            val count = repo.resumeAll()
-            if (count > 0) pumpQueue()
+            repo.resumeAll(target)
+            work.request(userInitiated = true, replace = true)
         }
     }
 
     fun retryAllFailed() {
+        val target = pairedPc.value?.targetId ?: return
         viewModelScope.launch {
-            val count = repo.retryAllFailed()
-            if (count > 0) pumpQueue()
+            repo.retryAllFailed(target)
+            work.request(userInitiated = true, replace = true)
         }
     }
 
     fun pauseItem(id: Long) {
         viewModelScope.launch {
-            val paused = repo.pause(id)
-            if (paused) {
-                activeJobs[id]?.cancel()
-            } else {
-                _snackbarMessage.value = "Checking final result — cannot pause while saving."
-            }
+            if (!repo.pause(id)) _snackbarMessage.value = "Checking final result. Saving is already in progress."
         }
     }
 
     fun resumeItem(id: Long) {
         viewModelScope.launch {
-            if (repo.resume(id)) pumpQueue()
+            if (repo.resume(id)) work.request(userInitiated = true, replace = true)
         }
     }
 
     fun cancelItem(id: Long) {
         viewModelScope.launch {
             when (repo.cancel(id)) {
-                CancelResult.CANCELLED -> {
-                    activeJobs[id]?.cancel()
-                }
+                CancelResult.CANCELLED -> work.request()
                 CancelResult.CHECKING_FINAL_RESULT -> {
                     _snackbarMessage.value = "Checking final result — file already sent to PC and will not be deleted."
                 }
@@ -613,48 +601,63 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setAutoBackup(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_AUTO_BACKUP, enabled).apply()
-        if (enabled && prefs.getLong(KEY_NEW_ONLY_CUTOFF, 0L) == 0L) {
-            prefs.edit().putLong(KEY_NEW_ONLY_CUTOFF, System.currentTimeMillis()).apply()
+        val target = pairedPc.value?.targetId
+        if (target == null) {
+            _snackbarMessage.value = "Pair a PC first."
+            return
         }
-        _settings.value = _settings.value.copy(autoBackupEnabled = enabled)
-        if (enabled && _settings.value.pcOnline) {
-            viewModelScope.launch {
-                enqueueAutoBackupCandidates(_galleryItems.value)
-                repo.resumeAll()
-                pumpQueue()
-            }
+        work.setAuto(target, enabled)
+        _settings.value = _settings.value.copy(autoChoices = _settings.value.autoChoices + (target to enabled))
+        viewModelScope.launch {
+            work.scheduleAuto(work.anyAuto())
+            if (enabled) work.request(scan = true, replace = computers.value.size == 1)
+            else db.queueDao().pauseAutomatic(target)
         }
+    }
+
+    fun setMediaTypes(photos: Boolean, videos: Boolean) {
+        if (!photos && !videos) {
+            _snackbarMessage.value = "Keep one media type selected or turn off automatic backup."
+            return
+        }
+        prefs.edit().putBoolean("auto_photos", photos).putBoolean("auto_videos", videos).apply()
+        _settings.value = _settings.value.copy(includePhotos = photos, includeVideos = videos)
+        viewModelScope.launch {
+            db.pairedPcDao().all().forEach { db.queueDao().pauseAutomatic(it.targetId) }
+            work.request(scan = true, replace = true)
+        }
+    }
+
+    fun setUploadMode(mode: UploadMode) {
+        work.uploadMode = mode
+        _settings.value = _settings.value.copy(uploadMode = mode)
     }
 
     fun setWifiOnly(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_WIFI_ONLY, enabled).apply()
         _settings.value = _settings.value.copy(wifiOnly = enabled)
+        work.request(replace = true)
     }
 
     fun setChargingOnly(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_CHARGING_ONLY, enabled).apply()
         _settings.value = _settings.value.copy(chargingOnly = enabled)
+        viewModelScope.launch { work.scheduleAuto(work.anyAuto()) }
+        work.request(replace = true)
     }
 
     fun setBackupScope(scope: BackupScope) {
-        prefs.edit().putString(KEY_SCOPE, scope.name).apply()
-        if (scope == BackupScope.NEW_ONLY) {
-            prefs.edit().putLong(KEY_NEW_ONLY_CUTOFF, System.currentTimeMillis()).apply()
-        }
+        if (_settings.value.scope == scope) return
+        if (scope == BackupScope.NEW_ONLY) work.snapshotGenerations()
+        prefs.edit().putString(KEY_SCOPE, scope.name)
+            .putLong(KEY_NEW_ONLY_CUTOFF, System.currentTimeMillis()).apply()
         _settings.value = _settings.value.copy(scope = scope)
-    }
-
-    fun setPcOnline(online: Boolean) {
-        prefs.edit().putBoolean(KEY_PC_ONLINE, online).apply()
-        receiver.offline = !online
-        _settings.value = _settings.value.copy(pcOnline = online)
-        if (online) {
-            viewModelScope.launch {
-                val resumed = repo.resumeAll()
-                if (resumed > 0) pumpQueue()
-                else if (_settings.value.autoBackupEnabled) enqueueAutoBackupCandidates(_galleryItems.value)
+        viewModelScope.launch {
+            if (scope == BackupScope.NEW_ONLY) db.pairedPcDao().all().forEach {
+                if (work.autoEnabled(it.targetId)) work.setAuto(it.targetId, true)
+                db.queueDao().pauseAutomatic(it.targetId)
             }
+            work.request(scan = true, replace = true)
         }
     }
 
@@ -662,11 +665,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val scopeName = prefs.getString(KEY_SCOPE, BackupScope.FULL_GALLERY.name)
         val scope = runCatching { BackupScope.valueOf(scopeName ?: "") }.getOrDefault(BackupScope.FULL_GALLERY)
         return BackupSettings(
-            autoBackupEnabled = prefs.getBoolean(KEY_AUTO_BACKUP, false),
             wifiOnly = prefs.getBoolean(KEY_WIFI_ONLY, true),
+            includePhotos = prefs.getBoolean("auto_photos", true),
+            includeVideos = prefs.getBoolean("auto_videos", true),
+            uploadMode = work.uploadMode,
             chargingOnly = prefs.getBoolean(KEY_CHARGING_ONLY, false),
             scope = scope,
-            pcOnline = prefs.getBoolean(KEY_PC_ONLINE, true),
         )
     }
 }

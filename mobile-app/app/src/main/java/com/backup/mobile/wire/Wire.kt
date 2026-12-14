@@ -44,6 +44,7 @@ object StrictLongSerializer : KSerializer<Long> {
 const val MAX_SAFE_BYTES: Long = 9_007_199_254_740_991L
 
 private val SHA256_RE = Regex("^[0-9a-f]{64}$")
+private val UTC_RE = Regex("""\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?Z""")
 
 internal fun requireSha256(v: String, field: String) =
     require(SHA256_RE.matches(v)) { "$field must be 64 lowercase hex digits" }
@@ -55,12 +56,19 @@ internal fun requireId(v: String, field: String) =
     require(v.length in 1..128) { "$field length" }
 
 internal fun requireUtc(v: String, field: String) {
+    require(UTC_RE.matches(v)) { "$field must be UTC" }
     try {
         Instant.parse(v)
     } catch (e: java.time.DateTimeException) {
         throw IllegalArgumentException("$field is not a UTC timestamp", e)
     }
-    require(v.endsWith("Z")) { "$field must be UTC" }
+}
+
+@Serializable
+data class ErrorResponse(val error: String) {
+    init {
+        require(error.length in 1..128) { "error length" }
+    }
 }
 
 @Serializable
@@ -112,6 +120,22 @@ data class UploadStatus(
         requireBytes(uploadLength, "upload_length")
         requireBytes(durableOffset, "durable_offset")
         require(durableOffset <= uploadLength) { "durable_offset exceeds upload_length" }
+        sealedVersion?.let { requireId(it, "sealed_version") }
+        receiptId?.let { requireId(it, "receipt_id") }
+        operationId?.let { requireId(it, "operation_id") }
+        require(error == null || error.length <= 128) { "error length" }
+        when (state) {
+            UploadState.RECEIVING -> require(sealedVersion == null) { "receiving upload is already sealed" }
+            UploadState.FAILED, UploadState.EXPIRED -> Unit
+            else -> require(sealedVersion != null && durableOffset == uploadLength) {
+                "sealed uploads require a version and all bytes"
+            }
+        }
+        if (state == UploadState.COMMITTED) {
+            require(receiptId != null && operationId != null && error == null) { "inconsistent commit result" }
+        } else {
+            require(receiptId == null) { "receipt before commit" }
+        }
     }
 }
 
@@ -127,6 +151,10 @@ data class DigestResponse(
     val sha256: String,
 ) {
     init {
+        requireId(uploadId, "upload_id")
+        requireId(deviceId, "device_id")
+        requireId(destinationId, "destination_id")
+        requireId(sealedVersion, "sealed_version")
         require(algorithm == "sha256") { "algorithm" }
         requireBytes(byteLength, "byte_length")
         requireSha256(sha256, "sha256")
@@ -165,12 +193,33 @@ data class Receipt(
     val state: String,
 ) {
     init {
+        requireId(receiptId, "receipt_id")
+        requireId(deviceId, "device_id")
+        requireId(destinationId, "destination_id")
+        requireId(operationId, "operation_id")
+        requireId(uploadId, "upload_id")
+        requireId(sealedVersion, "sealed_version")
+        requireId(fileVersion, "file_version")
         requireSha256(sha256, "sha256")
         requireBytes(byteLength, "byte_length")
         require(verificationMethod == "pc_sha256_v1") { "verification_method" }
         require(state == "COMMITTED") { "state" }
-        require(relativePath.length in 1..1024) { "relative_path" }
+        require(relativePath.length in 1..1024 &&
+            relativePath.none { it == ':' || it == '\\' || it.code < 32 } &&
+            relativePath.split('/').none { it.isEmpty() || it == "." || it == ".." }
+        ) { "relative_path" }
         requireUtc(publishedAt, "published_at")
+    }
+}
+
+@Serializable
+data class ReceiptList(
+    val receipts: List<Receipt>,
+    @SerialName("next_cursor") val nextCursor: String?,
+) {
+    init {
+        require(receipts.size <= 25) { "too many receipts" }
+        nextCursor?.let { requireId(it, "next_cursor") }
     }
 }
 
@@ -182,10 +231,15 @@ object WireJson {
     fun decode(schema: String, element: JsonElement): Any = when (schema) {
         "pairingRequest" -> json.decodeFromJsonElement(PairingRequest.serializer(), element)
         "pairingRequestResponse" -> json.decodeFromJsonElement(PairingRequestResponse.serializer(), element)
+        "pairingExchangeRequest" -> json.decodeFromJsonElement(PairingExchangeRequest.serializer(), element)
+        "pairingExchangeResult" -> json.decodeFromJsonElement(PairingExchangeResult.serializer(), element)
+        "healthResponse" -> json.decodeFromJsonElement(HealthResponse.serializer(), element)
+        "errorResponse" -> json.decodeFromJsonElement(ErrorResponse.serializer(), element)
         "uploadStatus" -> json.decodeFromJsonElement(UploadStatus.serializer(), element)
         "digestResponse" -> json.decodeFromJsonElement(DigestResponse.serializer(), element)
         "commitRequest" -> json.decodeFromJsonElement(CommitRequest.serializer(), element)
         "receipt" -> json.decodeFromJsonElement(Receipt.serializer(), element)
+        "receiptList" -> json.decodeFromJsonElement(ReceiptList.serializer(), element)
         else -> error("unknown schema $schema")
     }
 }

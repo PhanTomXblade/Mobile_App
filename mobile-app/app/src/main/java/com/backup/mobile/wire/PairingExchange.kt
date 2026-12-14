@@ -3,15 +3,16 @@ package com.backup.mobile.wire
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-/**
- * PROVISIONAL wire models for the second half of pairing (exchange the approved request for a device token).
- * They are not in contracts/src/wire.ts or the shared fixtures yet; add them there (Zod + fixtures) before the
- * Windows connector implements the endpoint, then delete this note.
- */
 @Serializable
 data class PairingExchangeRequest(
+    @SerialName("request_id") val requestId: String,
     @SerialName("exchange_secret") val exchangeSecret: String,
-)
+) {
+    init {
+        requireId(requestId, "request_id")
+        require(exchangeSecret.length in 16..256) { "exchange_secret length" }
+    }
+}
 
 @Serializable
 data class PairingExchangeResult(
@@ -25,5 +26,18 @@ data class PairingExchangeResult(
         require(deviceToken.length in 32..512) { "device_token length" }
         require(pcName.length in 1..64) { "pc_name length" }
         requireId(destinationId, "destination_id")
+    }
+}
+
+@Serializable
+data class HealthResponse(
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("destination_id") val destinationId: String,
+    @SerialName("pc_name") val pcName: String,
+) {
+    init {
+        requireId(deviceId, "device_id")
+        requireId(destinationId, "destination_id")
+        require(pcName.length in 1..64) { "pc_name length" }
     }
 }
