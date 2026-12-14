@@ -1,0 +1,208 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: Optional tag name to publish a GitHub Release (leave empty to only build release artifacts)
+        required: false
+        type: string
+      prerelease:
+        description: Mark GitHub Release as prerelease
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  GIT_DEFAULT_HASH: sha256
+
+jobs:
+  contracts:
+    name: Verify contracts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: contracts/package-lock.json
+
+      - name: Install dependencies
+        run: npm --prefix contracts ci
+
+      - name: Typecheck & test contracts
+        run: |
+          npm --prefix contracts run typecheck
+          npm --prefix contracts test
+
+  build-pc:
+    name: Build CloudPc Windows Installer
+    needs: [contracts]
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            contracts/package-lock.json
+            pc-app/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          npm --prefix contracts ci
+          npm --prefix pc-app ci
+
+      - name: Typecheck, lint, and test pc-app
+        run: |
+          npm --prefix pc-app run typecheck
+          npm --prefix pc-app run lint
+          npm --prefix pc-app test
+
+      - name: Build and verify packaged probe
+        shell: pwsh
+        run: |
+          npm --prefix pc-app run probe:dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+          node scripts/verify-matrix.mjs
+
+      - name: Build Windows installer
+        run: npm --prefix pc-app run dist
+
+      - name: Upload CloudPc installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pc-release
+          path: pc-app/build/installer/CloudPc-Setup.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  build-android:
+    name: Build ClouDroid Android Release
+    needs: [contracts]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure gradlew is executable
+        run: chmod +x mobile-app/gradlew
+
+      - name: Configure optional release signing
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            if [ -z "${ANDROID_STORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ] || [ -z "${ANDROID_KEY_PASSWORD:-}" ]; then
+              echo "ANDROID_KEYSTORE_BASE64 is set, but ANDROID_STORE_PASSWORD, ANDROID_KEY_ALIAS, or ANDROID_KEY_PASSWORD is missing." >&2
+              exit 1
+            fi
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
+            {
+              echo "BACKUP_KEYSTORE=${RUNNER_TEMP}/release.keystore"
+              echo "BACKUP_STORE_PASSWORD=${ANDROID_STORE_PASSWORD}"
+              echo "BACKUP_KEY_ALIAS=${ANDROID_KEY_ALIAS}"
+              echo "BACKUP_KEY_PASSWORD=${ANDROID_KEY_PASSWORD}"
+            } >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No ANDROID_KEYSTORE_BASE64 secret configured; building unsigned release artifacts."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run unit tests, lint, and release builds
+        working-directory: mobile-app
+        run: ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease :app:bundleRelease
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release.keystore"
+
+      - name: Stage release artifacts
+        run: |
+          mkdir -p android-dist
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            cp mobile-app/app/build/outputs/apk/release/app-release.apk android-dist/ClouDroid-release.apk
+            cp mobile-app/app/build/outputs/bundle/release/app-release.aab android-dist/ClouDroid-release.aab
+          else
+            cp mobile-app/app/build/outputs/apk/release/app-release-unsigned.apk android-dist/ClouDroid-release-unsigned.apk
+            cp mobile-app/app/build/outputs/bundle/release/app-release.aab android-dist/ClouDroid-release-unsigned.aab
+          fi
+
+      - name: Upload ClouDroid release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: android-dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-pc, build-android]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag_name != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download PC release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pc-release
+          path: release-assets
+
+      - name: Download Android release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release
+          path: release-assets
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag_name }}
+          PRERELEASE: ${{ inputs.prerelease || (startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '-')) || (inputs.tag_name != '' && contains(inputs.tag_name, '-')) }}
+        run: |
+          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            args=(--repo "$GITHUB_REPOSITORY" --title "$TAG_NAME" --generate-notes)
+            if [ "$PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            gh release create "$TAG_NAME" release-assets/* "${args[@]}"
+          fi

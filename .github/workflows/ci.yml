@@ -1,0 +1,133 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  GIT_DEFAULT_HASH: sha256
+
+jobs:
+  contracts:
+    name: Contracts (typecheck & Vitest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: contracts/package-lock.json
+
+      - name: Install dependencies
+        run: npm --prefix contracts ci
+
+      - name: Typecheck contracts
+        run: npm --prefix contracts run typecheck
+
+      - name: Run contract tests
+        run: npm --prefix contracts test
+
+  pc-app:
+    name: PC Connector (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            contracts/package-lock.json
+            pc-app/package-lock.json
+
+      - name: Install contracts dependencies
+        run: npm --prefix contracts ci
+
+      - name: Install pc-app dependencies
+        run: npm --prefix pc-app ci
+
+      - name: Typecheck pc-app
+        run: npm --prefix pc-app run typecheck
+
+      - name: Lint pc-app
+        run: npm --prefix pc-app run lint
+
+      - name: Run pc-app tests
+        run: npm --prefix pc-app test
+
+      - name: Build packaged probe
+        run: npm --prefix pc-app run probe:dist
+
+      - name: Run acceptance matrix against packaged probe
+        shell: pwsh
+        run: |
+          Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+          node scripts/verify-matrix.mjs
+
+      - name: Build Windows installer
+        run: npm --prefix pc-app run dist
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloudpc-windows-installer
+          path: pc-app/build/installer/CloudPc-Setup.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  mobile-app:
+    name: Android App (ClouDroid)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure gradlew is executable
+        run: chmod +x mobile-app/gradlew
+
+      - name: Run unit tests, lint, and debug build
+        working-directory: mobile-app
+        run: ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+
+      - name: Upload Android debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloudroid-android-debug
+          path: mobile-app/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Android test & lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloudroid-android-reports
+          path: mobile-app/app/build/reports/
+          if-no-files-found: ignore
+          retention-days: 7

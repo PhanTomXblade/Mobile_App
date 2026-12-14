@@ -1,0 +1,30 @@
+{
+  "schema": "errorResponse",
+  "valid": [
+    {
+      "name": "failure",
+      "value": {
+        "error": "stale_seal"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "empty error",
+      "value": {
+        "error": ""
+      }
+    },
+    {
+      "name": "conflicting result",
+      "value": {
+        "error": "bad_digest",
+        "receipt_id": "r1"
+      }
+    },
+    {
+      "name": "missing error",
+      "value": {}
+    }
+  ]
+}

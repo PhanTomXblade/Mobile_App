@@ -4,3 +4,10 @@ build/
 *.iml
 local.properties
 .idea/
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.apk
+*.aab
+*.exe

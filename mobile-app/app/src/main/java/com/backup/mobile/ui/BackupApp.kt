@@ -4,17 +4,24 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -34,6 +41,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -42,7 +51,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -65,6 +75,7 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import com.backup.mobile.data.HistoryEntity
 import com.backup.mobile.data.QueueItemEntity
 import com.backup.mobile.domain.Phase
+import com.backup.mobile.data.UploadMode
 import com.backup.mobile.ui.icons.GalleryIcons
 import com.backup.mobile.ui.theme.LocalBackupColors
 import java.text.DateFormat
@@ -78,6 +89,8 @@ fun BackupApp(vm: MainViewModel) {
     val context = LocalContext.current
 
     val uiState by vm.uiState.collectAsState()
+    val computers by vm.computers.collectAsState()
+    val manual by vm.manualRequest.collectAsState()
     val queue by vm.queue.collectAsState()
     val history by vm.history.collectAsState()
     val queueBadgeCount by vm.activeQueueBadgeCount.collectAsState()
@@ -95,116 +108,169 @@ fun BackupApp(vm: MainViewModel) {
         vm.onPermissionsResult()
     }
 
-    Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        bottomBar = {
-            NavigationBar {
-                NavigationBarItem(
-                    selected = tab == 0,
-                    onClick = { tab = 0 },
-                    icon = { Icon(GalleryIcons.PhotoLibrary, contentDescription = null) },
-                    label = { Text("Photos") },
-                    modifier = Modifier.heightIn(min = 48.dp),
-                )
-                NavigationBarItem(
-                    selected = tab == 1,
-                    onClick = { tab = 1 },
-                    icon = {
-                        BadgedBox(
-                            badge = {
-                                if (queueBadgeCount > 0) {
-                                    Badge { Text(if (queueBadgeCount > 99) "99+" else queueBadgeCount.toString()) }
+    Box(Modifier.fillMaxSize()) {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+        val scale = LocalDensity.current.fontScale
+            val useRail = maxWidth >= 600.dp || (maxWidth >= 440.dp && maxHeight < 420.dp)
+            val iconsOnly = if (useRail) maxHeight < 360.dp || scale > 1.25f else maxWidth < 252.dp * scale || maxHeight < 300.dp
+
+        @Composable
+        fun queueBadgeIcon() {
+            BadgedBox(
+                badge = {
+                    if (queueBadgeCount > 0) {
+                        Badge { Text(if (queueBadgeCount > 99) "99+" else queueBadgeCount.toString()) }
+                    }
+                },
+            ) {
+                Icon(GalleryIcons.HistoryClock, contentDescription = if (iconsOnly) "History" else null)
+            }
+        }
+
+        Scaffold(
+                contentWindowInsets = WindowInsets.safeDrawing,
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            bottomBar = {
+                if (!useRail) {
+                    NavigationBar {
+                        NavigationBarItem(
+                            selected = tab == 0,
+                            onClick = { tab = 0 },
+                            icon = { Icon(GalleryIcons.PhotoLibrary, contentDescription = if (iconsOnly) "Photos" else null) },
+                            label = if (iconsOnly) null else ({ Text("Photos") }),
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                        NavigationBarItem(
+                            selected = tab == 1,
+                            onClick = { tab = 1 },
+                            icon = { queueBadgeIcon() },
+                            label = if (iconsOnly) null else ({ Text("History") }),
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                        NavigationBarItem(
+                            selected = tab == 2,
+                            onClick = { tab = 2 },
+                            icon = { Icon(GalleryIcons.SyncQueue, contentDescription = if (iconsOnly) "Settings" else null) },
+                            label = if (iconsOnly) null else ({ Text("Settings") }),
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                    }
+                }
+            },
+        ) { pad ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(pad)
+                    .consumeWindowInsets(pad),
+            ) {
+                if (useRail) {
+                    NavigationRail(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        Spacer(Modifier.height(12.dp))
+                        NavigationRailItem(
+                            selected = tab == 0,
+                            onClick = { tab = 0 },
+                            icon = { Icon(GalleryIcons.PhotoLibrary, contentDescription = if (iconsOnly) "Photos" else null) },
+                            label = if (iconsOnly) null else ({ Text("Photos") }),
+                        )
+                        NavigationRailItem(
+                            selected = tab == 1,
+                            onClick = { tab = 1 },
+                            icon = { queueBadgeIcon() },
+                            label = if (iconsOnly) null else ({ Text("History") }),
+                        )
+                        NavigationRailItem(
+                            selected = tab == 2,
+                            onClick = { tab = 2 },
+                            icon = { Icon(GalleryIcons.SyncQueue, contentDescription = if (iconsOnly) "Settings" else null) },
+                            label = if (iconsOnly) null else ({ Text("Settings") }),
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                ) {
+                    when (tab) {
+                        0 -> GalleryHomeScreen(
+                            state = uiState,
+                            loadThumbnail = vm::loadThumbnail,
+                            onRequestPermissions = {
+                                permissionLauncher.launch(vm.mediaSource.requiredPermissions())
+                            },
+                            onLoadSampleGallery = vm::loadSampleGallery,
+                            onRefreshGallery = vm::refreshGallery,
+                            onOpenCloudSheet = { showCloudSheet = true },
+                            onOpenQueueTab = { tab = 1 },
+                            onSelectFilter = vm::selectFilter,
+                            onTileClick = { tile ->
+                                if (uiState.isSelectionMode) {
+                                    vm.toggleSelection(tile.item.mediaId)
+                                } else {
+                                    vm.openViewer(tile.item.mediaId)
                                 }
                             },
-                        ) {
-                            Icon(GalleryIcons.CloudUpload, contentDescription = null)
-                        }
-                    },
-                    label = { Text("Upload History") },
-                    modifier = Modifier.heightIn(min = 48.dp),
-                )
-                NavigationBarItem(
-                    selected = tab == 2,
-                    onClick = { tab = 2 },
-                    icon = { Icon(GalleryIcons.SyncQueue, contentDescription = null) },
-                    label = { Text("Settings") },
-                    modifier = Modifier.heightIn(min = 48.dp),
-                )
-            }
-        },
-    ) { pad ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(pad),
-        ) {
-            when (tab) {
-                0 -> GalleryHomeScreen(
-                    state = uiState,
-                    loadThumbnail = vm::loadThumbnail,
-                    onRequestPermissions = {
-                        permissionLauncher.launch(vm.mediaSource.requiredPermissions())
-                    },
-                    onLoadSampleGallery = vm::loadSampleGallery,
-                    onRefreshGallery = vm::refreshGallery,
-                    onOpenCloudSheet = { showCloudSheet = true },
-                    onOpenQueueTab = { tab = 1 },
-                    onSelectFilter = vm::selectFilter,
-                    onTileClick = { tile ->
-                        if (uiState.isSelectionMode) {
-                            vm.toggleSelection(tile.item.mediaId)
-                        } else {
-                            vm.openViewer(tile.item.mediaId)
-                        }
-                    },
-                    onTileLongPress = { tile -> vm.toggleSelection(tile.item.mediaId) },
-                    onSelectAllVisible = vm::selectAllVisible,
-                    onClearSelection = vm::clearSelection,
-                    onBackUpSelected = vm::backUpSelected,
-                    onBackUpAll = vm::backUpAllPending,
-                    onBackUpSection = vm::backUpSection,
-                    onPauseAll = vm::pauseAll,
-                    onResumeAll = vm::resumeAll,
-                    onRetryFailed = vm::retryAllFailed,
-                )
-                1 -> UploadHistoryScreen(
-                    queue = queue,
-                    history = history,
-                    summary = uiState.cloudSummary,
-                    onBackUpAll = vm::backUpAllPending,
-                    onPauseAll = vm::pauseAll,
-                    onResumeAll = vm::resumeAll,
-                    onRetryFailed = vm::retryAllFailed,
-                    onPauseItem = vm::pauseItem,
-                    onResumeItem = vm::resumeItem,
-                    onCancelItem = vm::cancelItem,
-                )
-                else -> CloudSettingsScreen(
-                    settings = uiState.settings,
-                    onToggleAutoBackup = vm::setAutoBackup,
-                    onToggleWifiOnly = vm::setWifiOnly,
-                    onToggleChargingOnly = vm::setChargingOnly,
-                    onSelectScope = vm::setBackupScope,
-                    onTogglePcOnline = vm::setPcOnline,
-                    paired = uiState.pairedPc,
-                    pairing = uiState.pairing,
-                    connection = uiState.connection,
-                    onScanQr = {
-                        val options = GmsBarcodeScannerOptions.Builder()
-                            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
-                            .build()
-                        GmsBarcodeScanning.getClient(context, options).startScan()
-                            .addOnSuccessListener { vm.startPairing(it.rawValue) }
-                            .addOnFailureListener {
-                                vm.reportPairingError("The scanner isn't available. Use \"Enter pairing link instead\".")
-                            }
-                    },
-                    onSubmitLink = vm::startPairing,
-                    onCancelPairing = vm::cancelPairing,
-                    onDismissPairingError = vm::dismissPairingError,
-                    onCheckConnection = vm::checkConnection,
-                    onUnpair = vm::unpair,
-                )
+                            onTileLongPress = { tile -> vm.toggleSelection(tile.item.mediaId) },
+                            onSelectAllVisible = vm::selectAllVisible,
+                            onClearSelection = vm::clearSelection,
+                            onBackUpSelected = vm::backUpSelected,
+                            onBackUpAll = vm::backUpAllPending,
+                            onBackUpSection = vm::backUpSection,
+                            onPauseAll = vm::pauseAll,
+                            onResumeAll = vm::resumeAll,
+                            onRetryFailed = vm::retryAllFailed,
+                        )
+                        1 -> UploadHistoryScreen(
+                            destination = uiState.pairedPc?.takeIf { computers.size > 1 }?.let { "${it.pcName} · ${it.host}" },
+                            queue = queue,
+                            history = history,
+                            itemSpeeds = uiState.itemSpeeds,
+                            onVerify = vm::verifyHistory,
+                            summary = uiState.cloudSummary,
+                            onBackUpAll = vm::backUpAllPending,
+                            onPauseAll = vm::pauseAll,
+                            onResumeAll = vm::resumeAll,
+                            onRetryFailed = vm::retryAllFailed,
+                            onPauseItem = vm::pauseItem,
+                            onResumeItem = vm::resumeItem,
+                            onCancelItem = vm::cancelItem,
+                        )
+                        else -> CloudSettingsScreen(
+                            settings = uiState.settings,
+                            onToggleAutoBackup = vm::setAutoBackup,
+                            onToggleWifiOnly = vm::setWifiOnly,
+                            onToggleChargingOnly = vm::setChargingOnly,
+                            onSelectScope = vm::setBackupScope,
+                            onMediaTypes = vm::setMediaTypes,
+                            onUploadMode = vm::setUploadMode,
+                            computers = computers,
+                            onSelectPc = vm::selectPc,
+                            paired = uiState.pairedPc,
+                            pairing = uiState.pairing,
+                            connection = uiState.connection,
+                            onScanQr = {
+                                val options = GmsBarcodeScannerOptions.Builder()
+                                    .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+                                    .build()
+                                GmsBarcodeScanning.getClient(context, options).startScan()
+                                    .addOnSuccessListener { vm.startPairing(it.rawValue) }
+                                    .addOnFailureListener {
+                                        vm.reportPairingError("The scanner isn't available. Use \"Enter pairing link instead\".")
+                                    }
+                            },
+                            onSubmitLink = vm::startPairing,
+                            onCancelPairing = vm::cancelPairing,
+                            onDismissPairingError = vm::dismissPairingError,
+                            onCheckConnection = vm::checkConnection,
+                            onUnpair = vm::unpair,
+                        )
+                    }
+                }
             }
         }
     }
@@ -231,6 +297,38 @@ fun BackupApp(vm: MainViewModel) {
         )
     }
 
+    manual?.let { request ->
+        var chosen by rememberSaveable(request) { mutableStateOf(arrayListOf(request.selected)) }
+        PairingDialog(
+            onDismissRequest = { vm.manualRequest.value = null },
+            title = "Choose backup PCs",
+            text = {
+                Column {
+                    val count = request.items.size
+                    Text("Send $count ${if (count == 1) "file" else "files"} to each checked PC.")
+                    for (pc in request.pcs) {
+                        val checked = pc.targetId in chosen
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            androidx.compose.material3.Checkbox(
+                                checked = checked,
+                                onCheckedChange = {
+                                    chosen = ArrayList(if (it) chosen + pc.targetId else chosen - pc.targetId)
+                                },
+                            )
+                            Text("${pc.pcName} · ${pc.host} · ${pc.certSha256.take(8)}")
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(enabled = chosen.isNotEmpty(), onClick = { vm.submitManual(request, chosen.toSet()) }) {
+                    Text("Back up")
+                }
+            },
+            dismissButton = { TextButton(onClick = { vm.manualRequest.value = null }) { Text("Cancel") } },
+        )
+    }
+
     // Cloud status bottom sheet
     if (showCloudSheet) {
         CloudStatusSheet(
@@ -245,13 +343,29 @@ fun BackupApp(vm: MainViewModel) {
             onOpenSettings = { tab = 2 },
         )
     }
+    }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ScreenHeading(title: String, short: String) {
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+        val compact = maxWidth < 220.dp * LocalDensity.current.fontScale || maxHeight < 380.dp
+        Text(
+            if (compact) short else title,
+            style = if (compact) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun UploadHistoryScreen(
+    destination: String?,
     queue: List<QueueItemEntity>,
     history: List<HistoryEntity>,
+    itemSpeeds: Map<Long, Long>,
+    onVerify: (HistoryEntity) -> Unit,
     summary: CloudSummary,
     onBackUpAll: () -> Unit,
     onPauseAll: () -> Unit,
@@ -269,15 +383,11 @@ private fun UploadHistoryScreen(
     }
 
     Column(Modifier.fillMaxSize()) {
-        TopAppBar(
-            title = {
-                Text(
-                    text = "Upload History",
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            },
-            actions = {
+        ScreenHeading("Upload History", "History")
+        if (destination != null) Text(destination, modifier = Modifier.padding(horizontal = 16.dp),
+            style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        val actions: @Composable () -> Unit = {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (summary.activeCount > 0 || summary.remainingCount > 0) {
                     if (summary.pausedCount > 0 && summary.activeCount == 0) {
                         TextButton(onClick = onResumeAll, modifier = Modifier.heightIn(min = 48.dp)) {
@@ -294,17 +404,21 @@ private fun UploadHistoryScreen(
                         Text("Retry failed")
                     }
                 }
-            },
-        )
+            }
+        }
 
         if (activeOrPending.isEmpty() && history.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
                     .padding(24.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.widthIn(max = 460.dp),
+                ) {
                     Icon(
                         imageVector = GalleryIcons.CloudDone,
                         contentDescription = null,
@@ -326,11 +440,13 @@ private fun UploadHistoryScreen(
                 }
             }
         } else {
-            LazyColumn(
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxSize(),
-            ) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                LazyColumn(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.widthIn(max = 720.dp).fillMaxSize(),
+                ) {
+                item(key = "queue-actions") { actions() }
                 if (activeOrPending.isNotEmpty()) {
                     item(key = "section-pending") {
                         Text(
@@ -342,6 +458,7 @@ private fun UploadHistoryScreen(
                     items(activeOrPending, key = { it.id }) { item ->
                         QueueItemCard(
                             item = item,
+                            speedBytesPerSec = itemSpeeds[item.id] ?: 0L,
                             onPause = { onPauseItem(item.id) },
                             onResume = { onResumeItem(item.id) },
                             onCancel = { onCancelItem(item.id) },
@@ -352,22 +469,25 @@ private fun UploadHistoryScreen(
                 if (history.isNotEmpty()) {
                     item(key = "section-verified") {
                         Text(
-                            text = "Verified backups (${history.size})",
+                            text = "Backup history (${history.size})",
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(top = 8.dp),
                         )
                     }
-                    items(history, key = { "h-${it.id}" }) { h -> HistoryRowCard(h) }
+                    items(history, key = { "h-${it.id}" }) { h -> HistoryRowCard(h) { onVerify(h) } }
                 }
+            }
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun QueueItemCard(
     item: QueueItemEntity,
+    speedBytesPerSec: Long,
     onPause: () -> Unit,
     onResume: () -> Unit,
     onCancel: () -> Unit,
@@ -375,7 +495,7 @@ private fun QueueItemCard(
     val phase = runCatching { Phase.valueOf(item.phase) }.getOrDefault(Phase.QUEUED)
     val frac = GalleryStateMapper.uploadFraction(item)
     val pct = (frac * 100f).toInt()
-    val statusText = GalleryStateMapper.qualifiedStatusLabel(phase, pct, item.blockReason)
+    val statusText = GalleryStateMapper.qualifiedStatusLabel(phase, pct, item.blockReason, speedBytesPerSec)
     val tone = GalleryStateMapper.semanticToneFor(phase)
     val semantic = LocalBackupColors.current
 
@@ -406,12 +526,8 @@ private fun QueueItemCard(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(Modifier.weight(1f).padding(end = 8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column {
                     Text(
                         text = item.displayName,
                         style = MaterialTheme.typography.titleSmall,
@@ -438,7 +554,7 @@ private fun QueueItemCard(
                 }
             }
 
-            // Progress bar (qualified upload progress â€” never shown as backed up until receipt arrives)
+            // Progress bar (qualified upload progress — never shown as backed up until receipt arrives)
             if (phase == Phase.UPLOADING || phase == Phase.PAUSED) {
                 LinearProgressIndicator(
                     progress = { frac },
@@ -466,7 +582,7 @@ private fun QueueItemCard(
 
             // Action row respecting backup-screen-review cancel/commit rules
             if (!phase.terminal) {
-                Row(
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -489,14 +605,14 @@ private fun QueueItemCard(
                         }
                         Phase.CHECKING_SAVED_FILE, Phase.COMMITTING -> {
                             TextButton(onClick = onCancel, modifier = Modifier.heightIn(min = 48.dp)) {
-                                Text("Checking final resultâ€¦")
+                                Text("Checking final result…")
                             }
                         }
                         else -> Unit
                     }
                 }
             } else if (phase == Phase.FAILED) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilledTonalButton(onClick = onResume, modifier = Modifier.heightIn(min = 48.dp)) {
                         Text("Retry")
                     }
@@ -510,7 +626,7 @@ private fun QueueItemCard(
 }
 
 @Composable
-private fun HistoryRowCard(h: HistoryEntity) {
+private fun HistoryRowCard(h: HistoryEntity, onVerify: () -> Unit) {
     val semantic = LocalBackupColors.current
     val timeLabel = remember(h.completedAt) {
         DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(h.completedAt))
@@ -523,8 +639,8 @@ private fun HistoryRowCard(h: HistoryEntity) {
         ) {
             Icon(
                 imageVector = GalleryIcons.CloudDone,
-                contentDescription = "Verified backup",
-                tint = semantic.verified,
+                contentDescription = if (h.outcome == "RETIRED") "Previous backup" else "Verified backup",
+                tint = if (h.outcome == "RETIRED") semantic.failed else semantic.verified,
                 modifier = Modifier.size(24.dp),
             )
             Column(Modifier.weight(1f)) {
@@ -536,7 +652,7 @@ private fun HistoryRowCard(h: HistoryEntity) {
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "Verified on ${h.destinationLabel} • ${GalleryStateMapper.formatFileSize(h.sizeBytes)}",
+                    text = if (h.outcome == "RETIRED") "PC copy changed or missing" else "Verified on ${h.destinationLabel} • ${GalleryStateMapper.formatFileSize(h.sizeBytes)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -545,12 +661,13 @@ private fun HistoryRowCard(h: HistoryEntity) {
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (h.outcome != "RETIRED") TextButton(onClick = onVerify, modifier = Modifier.heightIn(min = 48.dp)) { Text("Verify") }
             }
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun CloudSettingsScreen(
     settings: BackupSettings,
@@ -558,7 +675,10 @@ private fun CloudSettingsScreen(
     onToggleWifiOnly: (Boolean) -> Unit,
     onToggleChargingOnly: (Boolean) -> Unit,
     onSelectScope: (BackupScope) -> Unit,
-    onTogglePcOnline: (Boolean) -> Unit,
+    onMediaTypes: (Boolean, Boolean) -> Unit,
+    onUploadMode: (UploadMode) -> Unit,
+    computers: List<com.backup.mobile.data.PairedPcEntity>,
+    onSelectPc: (String) -> Unit,
     paired: com.backup.mobile.data.PairedPcEntity?,
     pairing: PairingUiState,
     connection: ConnectionStatus,
@@ -570,39 +690,54 @@ private fun CloudSettingsScreen(
     onUnpair: () -> Unit,
 ) {
     Column(Modifier.fillMaxSize()) {
-        TopAppBar(
-            title = {
-                Text(
-                    text = "Backup Settings",
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            },
-        )
+        ScreenHeading("Backup Settings", "Settings")
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .widthIn(max = 720.dp)
+                    .fillMaxSize()
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (computers.size > 1) {
+                        Text("Viewing backups for", style = MaterialTheme.typography.titleMedium)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            computers.forEach { pc ->
+                                FilterChip(
+                                    selected = paired?.targetId == pc.targetId,
+                                    onClick = { onSelectPc(pc.targetId) },
+                                    label = { Text("${pc.pcName} · ${pc.host} · ${pc.certSha256.take(8)}") },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                )
+                            }
+                        }
+                        Text(
+                            "Photos, history and queue controls show the selected PC. Other backups keep running.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        HorizontalDivider()
+                    }
                     Text(
-                        text = "Cloud Sync Behavior",
+                        text = "Backup preferences",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
                     SettingsToggleRow(
                         title = "Auto-backup",
-                        subtitle = "Automatically queue and upload gallery items in the background",
+                        subtitle = "Automatically back up to ${paired?.pcName ?: "your PC"}. Enable separately for each PC.",
                         checked = settings.autoBackupEnabled,
                         onCheckedChange = onToggleAutoBackup,
                     )
                     HorizontalDivider()
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Backup scope", style = MaterialTheme.typography.titleSmall)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Backup scope and transfer settings apply to all PCs", style = MaterialTheme.typography.titleSmall)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
                             BackupScope.entries.forEach { scope ->
                                 FilterChip(
                                     selected = settings.scope == scope,
@@ -613,6 +748,41 @@ private fun CloudSettingsScreen(
                             }
                         }
                     }
+                    HorizontalDivider()
+                    SettingsToggleRow(
+                        title = "Photos", subtitle = "Include photos in automatic backup",
+                        checked = settings.includePhotos,
+                        onCheckedChange = { onMediaTypes(it, settings.includeVideos) },
+                    )
+                    SettingsToggleRow(
+                        title = "Videos", subtitle = "Include videos in automatic backup",
+                        checked = settings.includeVideos,
+                        onCheckedChange = { onMediaTypes(settings.includePhotos, it) },
+                    )
+                    HorizontalDivider()
+                    Text("Simultaneous uploads", style = MaterialTheme.typography.titleSmall)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        UploadMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = settings.uploadMode == mode,
+                                onClick = { onUploadMode(mode) },
+                                label = { Text("${mode.label} (${mode.slots?.toString() ?: "1–6"})") },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        when (settings.uploadMode) {
+                            UploadMode.ADAPTIVE -> "Uses 1 file when battery is low, power saving is on or the phone is hot. Otherwise uses 4 on unmetered Wi-Fi, 6 while charging on that Wi-Fi, or 2 on other networks."
+                            UploadMode.BATTERY_SAVER -> "Uploads one file at a time to reduce battery use."
+                            else -> "Up to ${settings.uploadMode.slots} files at once. Higher limits can use more power and memory."
+                        } + " Active files finish when you lower the limit.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     HorizontalDivider()
                     SettingsToggleRow(
                         title = "Wi-Fi only",
@@ -641,36 +811,7 @@ private fun CloudSettingsScreen(
                 onUnpair = onUnpair,
             )
 
-            Card(
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "Transfers & testing",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "Transfer limit: 2 concurrent files (fixed)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = "Uploads still use a simulated connector until the real PC transfer is added.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    HorizontalDivider()
-                    SettingsToggleRow(
-                        title = "Simulate PC reachable",
-                        subtitle = "Turn off to test offline \"Waiting for PC\" and automatic resume",
-                        checked = settings.pcOnline,
-                        onCheckedChange = onTogglePcOnline,
-                    )
-                }
-            }
+        }
         }
     }
 }

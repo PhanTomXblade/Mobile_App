@@ -1,0 +1,40 @@
+{
+  "schema": "pairingExchangeRequest",
+  "valid": [
+    {
+      "name": "request secret",
+      "value": {
+        "request_id": "req-1",
+        "exchange_secret": "secret-1234567890abcdef"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "missing secret",
+      "value": {}
+    },
+    {
+      "name": "invalid type",
+      "value": {
+        "request_id": "req-1",
+        "exchange_secret": 123
+      }
+    },
+    {
+      "name": "short secret",
+      "value": {
+        "request_id": "req-1",
+        "exchange_secret": "x"
+      }
+    },
+    {
+      "name": "forged approval",
+      "value": {
+        "request_id": "req-1",
+        "exchange_secret": "secret-1234567890abcdef",
+        "approved": true
+      }
+    }
+  ]
+}

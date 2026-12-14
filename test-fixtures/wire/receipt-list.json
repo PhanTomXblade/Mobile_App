@@ -1,0 +1,107 @@
+{
+  "schema": "receiptList",
+  "valid": [
+    {
+      "name": "last page",
+      "value": {
+        "receipts": [],
+        "next_cursor": null
+      }
+    },
+    {
+      "name": "one verified 4 GiB receipt",
+      "value": {
+        "receipts": [
+          {
+            "receipt_id": "f31",
+            "device_id": "d1",
+            "destination_id": "r2",
+            "operation_id": "op17",
+            "upload_id": "u42",
+            "sealed_version": "v9",
+            "file_version": "w8",
+            "sha256": "abababababababababababababababababababababababababababababababab",
+            "byte_length": 4294967296,
+            "verification_method": "pc_sha256_v1",
+            "relative_path": "Photos/2026/12/12/IMG_0001.jpg",
+            "published_at": "2026-12-12T02:00:00Z",
+            "state": "COMMITTED"
+          }
+        ],
+        "next_cursor": "f31"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "missing cursor",
+      "value": {
+        "receipts": []
+      }
+    },
+    {
+      "name": "empty cursor",
+      "value": {
+        "receipts": [],
+        "next_cursor": ""
+      }
+    },
+    {
+      "name": "wrong format",
+      "value": {
+        "receipts": [
+          {
+            "receipt_id": "f31"
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    {
+      "name": "unsafe path",
+      "value": {
+        "receipts": [
+          {
+            "receipt_id": "f31",
+            "device_id": "d1",
+            "destination_id": "r2",
+            "operation_id": "op17",
+            "upload_id": "u42",
+            "sealed_version": "v9",
+            "file_version": "w8",
+            "sha256": "abababababababababababababababababababababababababababababababab",
+            "byte_length": 4294967296,
+            "verification_method": "pc_sha256_v1",
+            "relative_path": "../outside.jpg",
+            "published_at": "2026-12-12T02:00:00Z",
+            "state": "COMMITTED"
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    {
+      "name": "missing owner",
+      "value": {
+        "receipts": [
+          {
+            "receipt_id": "f31",
+            "device_id": "",
+            "destination_id": "r2",
+            "operation_id": "op17",
+            "upload_id": "u42",
+            "sealed_version": "v9",
+            "file_version": "w8",
+            "sha256": "abababababababababababababababababababababababababababababababab",
+            "byte_length": 4294967296,
+            "verification_method": "pc_sha256_v1",
+            "relative_path": "Photos/2026/12/12/IMG_0001.jpg",
+            "published_at": "2026-12-12T02:00:00Z",
+            "state": "COMMITTED"
+          }
+        ],
+        "next_cursor": null
+      }
+    }
+  ]
+}

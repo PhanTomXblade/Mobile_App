@@ -3,6 +3,7 @@ package com.backup.mobile.ui
 import com.backup.mobile.data.GalleryItem
 import com.backup.mobile.data.HistoryEntity
 import com.backup.mobile.data.QueueItemEntity
+import com.backup.mobile.data.TransferSpeedTracker
 import com.backup.mobile.domain.Phase
 import java.util.Calendar
 import java.util.Locale
@@ -188,5 +189,51 @@ class GalleryStateMapperTest {
         assertEquals("1:05", GalleryStateMapper.formatDuration(65_000L))
         assertEquals("0:09", GalleryStateMapper.formatDuration(9_000L))
         assertEquals("1.0 MB", GalleryStateMapper.formatFileSize(1_048_576L))
+    }
+
+    @Test
+    fun mapsAllSemanticRolesAndCommitCheckingCopy() {
+        assertEquals(SemanticTone.NEUTRAL, GalleryStateMapper.semanticToneFor(null))
+        assertEquals(SemanticTone.NEUTRAL, GalleryStateMapper.semanticToneFor(Phase.CANCELLED))
+        assertEquals(SemanticTone.WAITING, GalleryStateMapper.semanticToneFor(Phase.QUEUED))
+        assertEquals(SemanticTone.WAITING, GalleryStateMapper.semanticToneFor(Phase.PAUSED))
+        assertEquals(SemanticTone.WAITING, GalleryStateMapper.semanticToneFor(Phase.WAITING_FOR_PC))
+        assertEquals(SemanticTone.TRANSFERRING, GalleryStateMapper.semanticToneFor(Phase.UPLOADING))
+        assertEquals(SemanticTone.TRANSFERRING, GalleryStateMapper.semanticToneFor(Phase.CHECKING_SAVED_FILE))
+        assertEquals(SemanticTone.TRANSFERRING, GalleryStateMapper.semanticToneFor(Phase.COMMITTING))
+        assertEquals(SemanticTone.VERIFIED, GalleryStateMapper.semanticToneFor(Phase.SAVED))
+        assertEquals(SemanticTone.VERIFIED, GalleryStateMapper.semanticToneFor(Phase.ALREADY_BACKED_UP))
+        assertEquals(SemanticTone.FAILED, GalleryStateMapper.semanticToneFor(Phase.FAILED))
+
+        val checking = GalleryStateMapper.qualifiedStatusLabel(Phase.COMMITTING, 100, "Checking final result when the PC reconnects")
+        assertTrue(checking.contains("Checking final result"))
+        assertFalse(checking.contains("Backed up", ignoreCase = true))
+    }
+
+    @Test
+    fun tracksAndFormatsLiveUploadSpeed() {
+        TransferSpeedTracker.clearAll()
+        try {
+            TransferSpeedTracker.record(itemId = 7L, bytes = 1_048_576L, nowMs = 1_000L)
+            TransferSpeedTracker.record(itemId = 7L, bytes = 1_048_576L, nowMs = 2_000L)
+            val snap = TransferSpeedTracker.snapshot.value
+            assertEquals(2_097_152L, snap.totalBytesPerSec)
+            assertEquals(2_097_152L, snap.byItemBytesPerSec[7L])
+
+            assertEquals("2.0 MB/s", GalleryStateMapper.formatSpeed(snap.totalBytesPerSec))
+            val label = GalleryStateMapper.qualifiedStatusLabel(
+                Phase.UPLOADING,
+                uploadPercent = 45,
+                blockReason = null,
+                speedBytesPerSec = snap.byItemBytesPerSec[7L] ?: 0L,
+            )
+            assertTrue(label.contains("45%"))
+            assertTrue(label.contains("2.0 MB/s"))
+
+            TransferSpeedTracker.clear(itemId = 7L, nowMs = 2_100L)
+            assertEquals(0L, TransferSpeedTracker.snapshot.value.totalBytesPerSec)
+        } finally {
+            TransferSpeedTracker.clearAll()
+        }
     }
 }

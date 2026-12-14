@@ -47,7 +47,6 @@ data class PairedDevice(
  * one certificate fingerprint. Nothing here logs request or response bodies (they contain secrets).
  */
 class PairingClient(
-    private val clientFor: (pinHex: String) -> OkHttpClient = { PinnedTls.client(it) },
     private val now: () -> Instant = { Instant.now() },
     private val pollIntervalMs: Long = 1_500L,
 ) {
@@ -60,10 +59,10 @@ class PairingClient(
             PairingRequest(qr.nonce, deviceName.take(64), clientVersion.take(32)),
         )
         val req = Request.Builder()
-            .url(url(qr.host, qr.port, "/api/mobile/v2/pairing/requests"))
+            .url(url(qr.host, qr.port, "/api/mobile/v2/pairing/request"))
             .post(body.toRequestBody(jsonType))
             .build()
-        return call(clientFor(qr.fingerprint), req) { code, text ->
+        return call(PinnedTls.client(qr.fingerprint, qr.host), req) { code, text ->
             when (code) {
                 200, 201 -> decode { WireJson.json.decodeFromString(PairingRequestResponse.serializer(), text) }
                 404, 410 -> throw PairingException(PairingFailure.CODE_EXPIRED, "This pairing code has expired. Show a new QR code on the PC.")
@@ -76,12 +75,12 @@ class PairingClient(
     /** Step B: wait until the person at the PC approves, then trade the exchange secret for a device token. */
     suspend fun awaitApproval(qr: PairingQr, pending: PairingRequestResponse): PairedDevice {
         val deadline = Instant.parse(pending.expiresAt)
-        val client = clientFor(qr.fingerprint)
+        val client = PinnedTls.client(qr.fingerprint, qr.host)
         val body = WireJson.json.encodeToString(
             PairingExchangeRequest.serializer(),
-            PairingExchangeRequest(pending.exchangeSecret),
+            PairingExchangeRequest(pending.requestId, pending.exchangeSecret),
         )
-        val path = "/api/mobile/v2/pairing/requests/${java.net.URLEncoder.encode(pending.requestId, "UTF-8")}/exchange"
+        val path = "/api/mobile/v2/pairing/exchange"
         while (true) {
             if (!now().isBefore(deadline)) {
                 throw PairingException(PairingFailure.CODE_EXPIRED, "Approval timed out. Start pairing again.")
@@ -110,7 +109,7 @@ class PairingClient(
             .get()
             .build()
         return try {
-            call(clientFor(pinHex), req) { code, _ ->
+            call(PinnedTls.client(pinHex, host), req) { code, _ ->
                 when (code) {
                     200 -> Reachability.REACHABLE
                     401, 403 -> Reachability.REVOKED_BY_PC
@@ -125,7 +124,7 @@ class PairingClient(
         }
     }
 
-    private fun url(host: String, port: Int, path: String) = "https://$host:$port$path"
+    private fun url(host: String, port: Int, path: String) = "https://${PinnedTls.authority(host)}:$port$path"
 
     private inline fun <T> decode(block: () -> T): T = try {
         block()
@@ -142,6 +141,12 @@ class PairingClient(
                     }
                 }
             }
+        } catch (e: SecurityException) {
+            throw PairingException(
+                PairingFailure.UNREACHABLE,
+                "Local network access was denied. Allow local network access for Backup in Android settings.",
+                e,
+            )
         } catch (e: IOException) {
             throw translate(e)
         }
@@ -161,10 +166,21 @@ class PairingClient(
     private fun translate(e: IOException): PairingException {
         var t: Throwable? = e
         while (t != null) {
-            if (t is CertificateException) {
+            if (t is CertificateException || t is javax.net.ssl.SSLPeerUnverifiedException) {
                 return PairingException(
                     PairingFailure.CERT_MISMATCH,
                     "This is not the PC you scanned. Its security certificate does not match.",
+                    e,
+                )
+            }
+            val msg = t.message.orEmpty()
+            if (msg.contains("EPERM", ignoreCase = true) ||
+                msg.contains("EACCES", ignoreCase = true) ||
+                msg.contains("Operation not permitted", ignoreCase = true)
+            ) {
+                return PairingException(
+                    PairingFailure.UNREACHABLE,
+                    "Local network access was blocked. Allow local network access for Backup in Android settings.",
                     e,
                 )
             }

@@ -20,6 +20,14 @@
                                     "upload_id":  "u1"
                                 },
                       "name":  "hash ready 4GiB"
+                  },
+                  {
+                      "name": "committed receipt and operation",
+                      "value": {
+                          "upload_id": "u1", "destination_id": "r1", "state": "COMMITTED",
+                          "durable_offset": 10, "upload_length": 10, "sealed_version": "v1",
+                          "operation_id": "op1", "receipt_id": "receipt1", "error": null
+                      }
                   }
               ],
     "schema":  "uploadStatus",
@@ -63,6 +71,43 @@
                                       "upload_id":  "u1"
                                   },
                         "name":  "length as string"
+                    },
+                    {
+                        "name": "sealed before final byte",
+                        "value": {
+                            "upload_id": "u1", "destination_id": "r1", "state": "HASH_READY",
+                            "upload_length": 10, "durable_offset": 5, "sealed_version": "v1"
+                        }
+                    },
+                    {
+                        "name": "missing seal",
+                        "value": {
+                            "upload_id": "u1", "destination_id": "r1", "state": "HASH_READY",
+                            "upload_length": 10, "durable_offset": 10
+                        }
+                    },
+                    {
+                        "name": "receipt before commit",
+                        "value": {
+                            "upload_id": "u1", "destination_id": "r1", "state": "RECEIVING",
+                            "upload_length": 10, "durable_offset": 5, "receipt_id": "receipt1"
+                        }
+                    },
+                    {
+                        "name": "committed but missing receipt",
+                        "value": {
+                            "upload_id": "u1", "destination_id": "r1", "state": "COMMITTED",
+                            "upload_length": 10, "durable_offset": 10, "sealed_version": "v1",
+                            "operation_id": "op1"
+                        }
+                    },
+                    {
+                        "name": "receipt and error conflict",
+                        "value": {
+                            "upload_id": "u1", "destination_id": "r1", "state": "COMMITTED",
+                            "upload_length": 10, "durable_offset": 10, "sealed_version": "v1",
+                            "operation_id": "op1", "receipt_id": "receipt1", "error": "failed"
+                        }
                     }
                 ]
 }

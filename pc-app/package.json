@@ -1,0 +1,52 @@
+{
+  "name": "mobile-backup-connector",
+  "version": "0.2.1",
+  "description": "CloudPc for ClouDroid backups",
+  "author": "CloudPc",
+  "private": true,
+  "type": "module",
+  "main": "build/pc-app/src/main.js",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src test",
+    "test": "npm run build && node --test build/pc-app/test/*.test.js",
+    "start": "npm run build && electron .",
+    "dist": "npm run build && electron-builder --win nsis --x64",
+    "probe:dist": "npm run build && electron-builder --config probe/config.cjs --win nsis --x64",
+    "probe": "node probe/run.mjs"
+  },
+  "dependencies": {
+    "@tus/file-store": "^2.0.0",
+    "@tus/server": "^2.0.0",
+    "bonjour-service": "^1.3.0",
+    "qrcode": "^1.5.4",
+    "selfsigned": "^5.2.0",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/qrcode": "^1.5.5",
+    "electron": "45.7.0",
+    "electron-builder": "^26.0.12",
+    "eslint": "^9.39.0",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.46.0"
+  },
+  "build": {
+    "appId": "com.backup.mobile.connector",
+    "productName": "CloudPc",
+    "files": ["build/pc-app/src/**", "build/contracts/src/**", "assets/**", "!node_modules/@tus/**"],
+    "directories": { "output": "build/installer" },
+    "win": { "signExecutable": false, "icon": "assets/cloudpc.ico" },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "artifactName": "CloudPc-Setup.exe",
+      "shortcutName": "CloudPc",
+      "createStartMenuShortcut": true,
+      "createDesktopShortcut": "always",
+      "runAfterFinish": true
+    }
+  }
+}

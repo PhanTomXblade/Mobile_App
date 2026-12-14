@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import SwaggerParser from "@apidevtools/swagger-parser";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { schemas, type SchemaName } from "../src/wire";
@@ -16,6 +17,18 @@ interface FixtureFile {
 }
 
 const files = readdirSync(dir).filter((f) => f.endsWith(".json"));
+
+it("publishes an OpenAPI 3.1 document covering every shared schema", async () => {
+  const api = await SwaggerParser.validate(join(__dirname, "..", "openapi.yaml"), {
+    resolve: { external: false },
+  });
+  if (!("openapi" in api)) throw new Error("Expected an OpenAPI document");
+  expect(api.openapi).toMatch(/^3\.1\./);
+  for (const key of Object.keys(schemas)) {
+    const name = key[0].toUpperCase() + key.slice(1);
+    expect(api.components?.schemas).toHaveProperty(name);
+  }
+});
 
 describe("shared wire fixtures", () => {
   it("has fixtures for every schema", () => {

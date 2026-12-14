@@ -1,5 +1,6 @@
 package com.backup.mobile.pairing
 
+import java.net.InetAddress
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.CertificateException
@@ -11,9 +12,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 
 /**
- * TLS for a PC with a self-signed certificate: the connection is trusted if and only if the server's leaf
- * certificate hashes to the fingerprint captured during pairing. System CAs and host names are ignored, so a changed
- * DHCP address still works but a different certificate never does.
+ * The QR fixes the certificate and route. OkHttp still validates the certificate SAN.
  */
 object PinnedTls {
     fun sha256Hex(bytes: ByteArray): String =
@@ -38,14 +37,22 @@ object PinnedTls {
         override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
     }
 
-    fun client(pinHex: String, connectTimeoutSec: Long = 5, readTimeoutSec: Long = 15): OkHttpClient {
+    fun authority(route: String) = if (route == "127.0.0.1") route else "mobile-backup.local"
+
+    fun client(pinHex: String, route: String, connectTimeoutSec: Long = 5, readTimeoutSec: Long = 15): OkHttpClient {
         require(pinHex.length == 64) { "pin must be 64 hex digits" }
         val trust = PinnedTrustManager(pinHex)
         val ctx = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), SecureRandom()) }
         return OkHttpClient.Builder()
             .sslSocketFactory(ctx.socketFactory, trust)
-            // Host name checks are replaced by the certificate pin above.
-            .hostnameVerifier { _, _ -> true }
+            .dns(object : okhttp3.Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    if (hostname != authority(route)) throw java.net.UnknownHostException()
+                    return InetAddress.getAllByName(route).filter {
+                        it.isSiteLocalAddress || it.isLoopbackAddress || it.isLinkLocalAddress
+                    }.ifEmpty { throw java.net.UnknownHostException() }
+                }
+            })
             .protocols(listOf(Protocol.HTTP_1_1))
             .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSec, TimeUnit.SECONDS)

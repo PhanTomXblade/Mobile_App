@@ -1,0 +1,63 @@
+{
+  "schema": "pairingQr",
+  "valid": [
+    {
+      "name": "private IPv4",
+      "value": "backuppair://192.168.1.25:8443?fp=abababababababababababababababababababababababababababababababab&n=QrNonce-Test_123456"
+    },
+    {
+      "name": "mDNS with colon-separated pin",
+      "value": "backuppair://Home-PC.local:8443?fp=AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB&n=QrNonce-Test_123456"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "public host",
+      "value": "backuppair://8.8.8.8:8443?fp=abababababababababababababababababababababababababababababababab&n=QrNonce-Test_123456"
+    },
+    {
+      "name": "out of range IP",
+      "value": "backuppair://192.168.999.1:8443?fp=abababababababababababababababababababababababababababababababab&n=QrNonce-Test_123456"
+    },
+    {
+      "name": "ambiguous octets",
+      "value": "backuppair://010.0.0.1:8443?fp=abababababababababababababababababababababababababababababababab&n=QrNonce-Test_123456"
+    },
+    {
+      "name": "credential in address",
+      "value": "backuppair://admin@10.0.0.1:8443?fp=abababababababababababababababababababababababababababababababab&n=QrNonce-Test_123456"
+    },
+    {
+      "name": "duplicate nonce",
+      "value": "backuppair://192.168.1.25:8443?fp=abababababababababababababababababababababababababababababababab&n=QrNonce-Test_123456&n=QrNonce-Test_654321"
+    },
+    {
+      "name": "missing pin",
+      "value": "backuppair://192.168.1.25:8443?n=QrNonce-Test_123456"
+    },
+    {
+      "name": "truncated pin",
+      "value": "backuppair://192.168.1.25:8443?fp=ab&n=QrNonce-Test_123456"
+    },
+    {
+      "name": "port too high",
+      "value": "backuppair://192.168.1.25:65536?fp=abababababababababababababababababababababababababababababababab&n=QrNonce-Test_123456"
+    },
+    {
+      "name": "non-pairing link",
+      "value": "https://192.168.1.25:8443?fp=abababababababababababababababababababababababababababababababab&n=QrNonce-Test_123456"
+    },
+    {
+      "name": "fragment",
+      "value": "backuppair://192.168.1.25:8443?fp=abababababababababababababababababababababababababababababababab&n=QrNonce-Test_123456#foo"
+    },
+    {
+      "name": "extra path",
+      "value": "backuppair://192.168.1.25:8443/path?fp=abababababababababababababababababababababababababababababababab&n=QrNonce-Test_123456"
+    },
+    {
+      "name": "invalid type",
+      "value": 42
+    }
+  ]
+}

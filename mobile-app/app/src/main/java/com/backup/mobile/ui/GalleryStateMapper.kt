@@ -59,6 +59,7 @@ data class GalleryTileState(
     val phase: Phase?,
     val uploadFraction: Float,
     val uploadPercent: Int,
+    val speedBytesPerSec: Long = 0L,
     val statusLabel: String,
     val tone: SemanticTone,
 ) {
@@ -89,6 +90,7 @@ data class CloudSummary(
     val pausedCount: Int,
     val failedCount: Int,
     val waitingOfflineCount: Int,
+    val speedBytesPerSec: Long = 0L,
     val tone: SemanticTone,
 )
 
@@ -111,13 +113,19 @@ object GalleryStateMapper {
      * Produces user-facing copy that strictly qualifies 100% as upload progress until
      * a durable PC receipt arrives (backup-screen-review rule 2).
      */
-    fun qualifiedStatusLabel(phase: Phase?, uploadPercent: Int, blockReason: String?): String = when (phase) {
+    fun qualifiedStatusLabel(
+        phase: Phase?,
+        uploadPercent: Int,
+        blockReason: String?,
+        speedBytesPerSec: Long = 0L,
+    ): String = when (phase) {
         null -> "Not backed up"
         Phase.QUEUED -> "Queued for backup"
         Phase.UPLOADING -> if (uploadPercent >= 100) {
             "100% uploaded — waiting to verify"
         } else {
-            "Uploading • $uploadPercent%"
+            val speed = if (speedBytesPerSec > 0L) " • ${formatSpeed(speedBytesPerSec)}" else ""
+            "Uploading • $uploadPercent%$speed"
         }
         Phase.CHECKING_SAVED_FILE -> blockReason ?: "100% uploaded — checking saved file on PC"
         Phase.COMMITTING -> blockReason ?: "Saving & awaiting receipt"
@@ -145,29 +153,24 @@ object GalleryStateMapper {
     fun mapTiles(
         gallery: List<GalleryItem>,
         queue: List<QueueItemEntity>,
+        itemSpeeds: Map<Long, Long> = emptyMap(),
     ): List<GalleryTileState> {
-        // Index queue rows by mediaId+sourceVersion first, falling back to latest row for mediaId.
-        val byExactKey = HashMap<String, QueueItemEntity>(queue.size)
-        val byMediaId = HashMap<String, QueueItemEntity>(queue.size)
-        for (row in queue) {
-            byExactKey["${row.mediaId}|${row.sourceVersion}"] = row
-            val existing = byMediaId[row.mediaId]
-            if (existing == null || row.updatedAt >= existing.updatedAt) {
-                byMediaId[row.mediaId] = row
-            }
-        }
+        // A receipt for an older version must never mark modified media as backed up.
+        val byExactKey = queue.associateBy { it.mediaId to it.sourceVersion }
         return gallery.map { item ->
-            val row = byExactKey["${item.mediaId}|${item.sourceVersion}"] ?: byMediaId[item.mediaId]
+            val row = byExactKey[item.mediaId to item.sourceVersion]
             val phase = row?.let { runCatching { Phase.valueOf(it.phase) }.getOrNull() }
             val frac = uploadFraction(row)
             val pct = (frac * 100f).toInt().coerceIn(0, 100)
+            val speed = if (phase == Phase.UPLOADING && row != null) itemSpeeds[row.id] ?: 0L else 0L
             GalleryTileState(
                 item = item,
                 queueRow = row,
                 phase = phase,
                 uploadFraction = frac,
                 uploadPercent = pct,
-                statusLabel = qualifiedStatusLabel(phase, pct, row?.blockReason),
+                speedBytesPerSec = speed,
+                statusLabel = qualifiedStatusLabel(phase, pct, row?.blockReason, speed),
                 tone = semanticToneFor(phase),
             )
         }
@@ -247,6 +250,7 @@ object GalleryStateMapper {
         pcOnline: Boolean,
         autoBackupEnabled: Boolean,
         destinationLabel: String = "Home PC",
+        speedBytesPerSec: Long = 0L,
     ): CloudSummary {
         val phases = queue.mapNotNull { row ->
             runCatching { Phase.valueOf(row.phase) }.getOrNull()?.let { row to it }
@@ -305,7 +309,15 @@ object GalleryStateMapper {
                 else -> CloudSummary(
                     state = CloudBannerState.UPLOADING,
                     title = "Backing up $inFlightCount ${if (inFlightCount == 1) "item" else "items"}",
-                    subtitle = "${primary.first.displayName} • ${if (pct >= 100) "100% uploaded (verifying next)" else "$pct% uploaded"}",
+                    subtitle = buildString {
+                        append(primary.first.displayName)
+                        append(" • ")
+                        append(if (pct >= 100) "100% uploaded (verifying next)" else "$pct% uploaded")
+                        if (pct < 100 && speedBytesPerSec > 0L) {
+                            append(" • ")
+                            append(formatSpeed(speedBytesPerSec))
+                        }
+                    },
                     progress = avgProgress,
                     backedUpCount = backedUpGalleryCount,
                     totalGalleryCount = totalGalleryCount,
@@ -314,6 +326,7 @@ object GalleryStateMapper {
                     pausedCount = pausedRows.size,
                     failedCount = failedRows.size,
                     waitingOfflineCount = offlineRows.size,
+                    speedBytesPerSec = speedBytesPerSec,
                     tone = SemanticTone.TRANSFERRING,
                 )
             }
@@ -392,10 +405,10 @@ object GalleryStateMapper {
             )
         }
 
-        if (totalGalleryCount == 0 && history.isEmpty()) {
+        if (totalGalleryCount == 0) {
             return CloudSummary(
                 state = CloudBannerState.EMPTY,
-                title = "Cloud backup ready",
+                title = "PC backup ready",
                 subtitle = if (autoBackupEnabled) "Auto-backup on • $destinationLabel" else "Auto-backup off • $destinationLabel",
                 progress = null,
                 backedUpCount = 0,
@@ -450,6 +463,9 @@ object GalleryStateMapper {
             tone = SemanticTone.VERIFIED,
         )
     }
+
+    fun formatSpeed(bytesPerSec: Long): String =
+        if (bytesPerSec <= 0L) "" else "${formatFileSize(bytesPerSec)}/s"
 
     fun formatFileSize(bytes: Long): String {
         if (bytes < 1024L) return "$bytes B"
