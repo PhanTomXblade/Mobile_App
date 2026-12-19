@@ -45,6 +45,8 @@ const logBox = el("log-box");
 
 let latestState = null;
 let pendingRevokeId = null;
+let lastHostsKey = "";
+let lastDevicesKey = "";
 
 function toneFor(status) {
   switch (status) {
@@ -95,13 +97,17 @@ function render(state) {
   btnPair.textContent = state.devices.length ? "Add another phone" : "Show QR Code";
   btnCleanup.disabled = !canPair;
 
-  hostSelect.innerHTML = "";
-  for (const host of state.hosts) {
-    const opt = document.createElement("option");
-    opt.value = host.address;
-    opt.textContent = host.virtual ? `${host.label} [virtual]` : host.label;
-    opt.selected = host.address === state.selectedHost;
-    hostSelect.appendChild(opt);
+  const hostsKey = JSON.stringify({ selected: state.selectedHost, hosts: state.hosts });
+  if (hostsKey !== lastHostsKey) {
+    lastHostsKey = hostsKey;
+    hostSelect.innerHTML = "";
+    for (const host of state.hosts) {
+      const opt = document.createElement("option");
+      opt.value = host.address;
+      opt.textContent = host.virtual ? `${host.label} [virtual]` : host.label;
+      opt.selected = host.address === state.selectedHost;
+      hostSelect.appendChild(opt);
+    }
   }
 
   if (state.pendingApproval) {
@@ -132,54 +138,63 @@ function render(state) {
     inviteExpiry.textContent = "";
   }
 
-  deviceList.innerHTML = "";
-  noDevices.classList.toggle("hidden", state.devices.length > 0);
-  for (const device of state.devices) {
-    const li = document.createElement("li");
-    li.className = "device-item";
+  const devicesKey = JSON.stringify({
+    devices: state.devices,
+    pendingRevokeId,
+    canPair,
+    destinationPath: state.destinationPath,
+  });
+  if (devicesKey !== lastDevicesKey) {
+    lastDevicesKey = devicesKey;
+    deviceList.innerHTML = "";
+    noDevices.classList.toggle("hidden", state.devices.length > 0);
+    for (const device of state.devices) {
+      const li = document.createElement("li");
+      li.className = "device-item";
 
-    const info = document.createElement("div");
-    const name = document.createElement("div");
-    name.className = "device-name";
-    name.textContent = device.name;
-    const id = document.createElement("div");
-    id.className = "muted small mono";
-    id.textContent = device.id;
-    const counts = document.createElement("div");
-    counts.className = "small";
-    const deviceFolder = device.folderPath ?? state.destinationPath;
-    counts.textContent = deviceFolder
-      ? `${device.saved} saved · ${device.pending} unfinished · ${deviceFolder}`
-      : "Choose a folder to see backups";
-    info.append(name, counts, id);
+      const info = document.createElement("div");
+      const name = document.createElement("div");
+      name.className = "device-name";
+      name.textContent = device.name;
+      const id = document.createElement("div");
+      id.className = "muted small mono";
+      id.textContent = device.id;
+      const counts = document.createElement("div");
+      counts.className = "small";
+      const deviceFolder = device.folderPath ?? state.destinationPath;
+      counts.textContent = deviceFolder
+        ? `${device.saved} saved · ${device.pending} unfinished · ${deviceFolder}`
+        : "Choose a folder to see backups";
+      info.append(name, counts, id);
 
-    const actions = document.createElement("div");
-    actions.className = "actions";
+      const actions = document.createElement("div");
+      actions.className = "actions";
 
-    const repairBtn = document.createElement("button");
-    repairBtn.type = "button";
-    repairBtn.className = "btn btn-secondary";
-    repairBtn.textContent = "Re-pair";
-    repairBtn.disabled = !canPair;
-    repairBtn.addEventListener("click", () => run(() => api.createInvite(device.id)));
+      const repairBtn = document.createElement("button");
+      repairBtn.type = "button";
+      repairBtn.className = "btn btn-secondary";
+      repairBtn.textContent = "Re-pair";
+      repairBtn.disabled = !canPair;
+      repairBtn.addEventListener("click", () => run(() => api.createInvite(device.id)));
 
-    const revokeBtn = document.createElement("button");
-    revokeBtn.type = "button";
-    revokeBtn.className = "btn btn-danger";
-    revokeBtn.textContent = pendingRevokeId === device.id ? "Confirm Revoke" : "Revoke";
-    revokeBtn.addEventListener("click", () => {
-      if (pendingRevokeId !== device.id) {
-        pendingRevokeId = device.id;
-        render(latestState);
-        return;
-      }
-      pendingRevokeId = null;
-      void run(() => api.revokeDevice(device.id));
-    });
+      const revokeBtn = document.createElement("button");
+      revokeBtn.type = "button";
+      revokeBtn.className = "btn btn-danger";
+      revokeBtn.textContent = pendingRevokeId === device.id ? "Confirm Revoke" : "Revoke";
+      revokeBtn.addEventListener("click", () => {
+        if (pendingRevokeId !== device.id) {
+          pendingRevokeId = device.id;
+          render(latestState);
+          return;
+        }
+        pendingRevokeId = null;
+        void run(() => api.revokeDevice(device.id));
+      });
 
-    actions.append(repairBtn, revokeBtn);
-    li.append(info, actions);
-    deviceList.appendChild(li);
+      actions.append(repairBtn, revokeBtn);
+      li.append(info, actions);
+      deviceList.appendChild(li);
+    }
   }
 
   cleanupMeta.textContent = state.lastCleanupAt
@@ -220,7 +235,8 @@ btnPair.addEventListener("click", () => {
 btnDismissInvite.addEventListener("click", () => void run(() => api.dismissInvite()));
 btnCopyLink.addEventListener("click", async () => {
   if (!latestState?.invite) return;
-  await api.copyText(latestState.invite.link);
+  const copied = await api.copyInviteLink();
+  if (!copied) return;
   btnCopyLink.textContent = "Copied";
   setTimeout(() => {
     btnCopyLink.textContent = "Copy Link";

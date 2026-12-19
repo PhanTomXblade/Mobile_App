@@ -76,16 +76,21 @@ class ConnectorRoundTripTest {
                         val repo = BackupRepository(db)
                         repo.enqueue(pc.targetId, listOf(media), automatic = false)
                         val item = repo.queue.first().single()
-                        val client = ConnectorClient(pc, requireNotNull(vault.load(pc.deviceId))) {
-                            // Simulate the network going offline between acknowledged PATCH requests.
-                            val offset = requireNotNull(db.queueDao().get(item.id)).offsetHint
-                            if (offset in 1 until item.sizeBytes) throw PcOfflineException()
+                        var interruptedAt = 0L
+                        val client = ConnectorClient(pc, requireNotNull(vault.load(pc.deviceId))) { request ->
+                            // A non-zero PATCH offset comes from the connector's acknowledged progress.
+                            val offset = request.header("Upload-Offset")?.toLongOrNull() ?: 0L
+                            if (offset > 0) {
+                                interruptedAt = offset
+                                throw PcOfflineException()
+                            }
                         }
                         client.health()
                         assertFalse(repo.process(item, client, source))
                         val partial = repo.queue.first().single()
                         assertEquals(Phase.WAITING_FOR_PC.name, partial.phase)
-                        assertTrue(partial.offsetHint in 1 until media.sizeBytes)
+                        assertTrue(interruptedAt in 1 until media.sizeBytes)
+                        assertTrue(partial.offsetHint <= interruptedAt)
                         assertTrue(repo.history.first().isEmpty())
                     }
 
@@ -150,14 +155,19 @@ class ConnectorRoundTripTest {
                             val largeItem = repo.queue.first().single { it.mediaId == largeMedia.mediaId }
                             assertEquals(largeExpected, source.computeSha256(largeItem))
 
-                            val interruptingClient = ConnectorClient(pc, token) {
-                                val offset = requireNotNull(db.queueDao().get(largeItem.id)).offsetHint
-                                if (offset in 1 until largeItem.sizeBytes) throw PcOfflineException()
+                            var interruptedAt = 0L
+                            val interruptingClient = ConnectorClient(pc, token) { request ->
+                                val offset = request.header("Upload-Offset")?.toLongOrNull() ?: 0L
+                                if (offset > 0) {
+                                    interruptedAt = offset
+                                    throw PcOfflineException()
+                                }
                             }
                             assertFalse(repo.process(largeItem, interruptingClient, source))
                             val largePartial = requireNotNull(db.queueDao().get(largeItem.id))
                             assertEquals(Phase.WAITING_FOR_PC.name, largePartial.phase)
-                            assertTrue(largePartial.offsetHint >= 2 * 1024 * 1024L && largePartial.offsetHint < largeMedia.sizeBytes)
+                            assertTrue(interruptedAt in (2 * 1024 * 1024L) until largeMedia.sizeBytes)
+                            assertTrue(largePartial.offsetHint <= interruptedAt)
 
                             assertEquals(CancelResult.CANCELLED, repo.cancel(largePartial.id))
                             val cancelled = requireNotNull(db.queueDao().get(largePartial.id))

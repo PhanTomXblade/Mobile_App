@@ -6,6 +6,8 @@
     "start": "node scripts/run.mjs android",
     "dev": "node scripts/run.mjs android",
     "android": "node scripts/run.mjs android",
+    "mobile": "node scripts/run.mjs android --usb",
+    "mobile check": "node scripts/run.mjs devices",
     "android:build": "node scripts/run.mjs gradle :app:assembleDebug",
     "android:install": "node scripts/run.mjs gradle :app:installDebug",
     "android:test": "node scripts/run.mjs gradle :app:testDebugUnitTest",

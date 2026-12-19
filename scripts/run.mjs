@@ -75,11 +75,12 @@ function resolveJavaHome() {
   );
 }
 
-function buildGradleEnv() {
+function buildGradleEnv(extraEnv = {}) {
   const javaHome = resolveJavaHome();
   const sep = isWindows() ? ';' : ':';
   return {
     ...process.env,
+    ...extraEnv,
     JAVA_HOME: javaHome,
     PATH: `${path.join(javaHome, 'bin')}${sep}${process.env.PATH || ''}`,
   };
@@ -139,9 +140,12 @@ function runSyncOrExit(command, args, options = {}) {
   }
 }
 
-function runGradle(gradleArgs) {
-  const env = buildGradleEnv();
+function runGradle(gradleArgs, serial = null) {
+  const env = buildGradleEnv(serial ? { ANDROID_SERIAL: serial } : {});
   console.log(`[gradle] JAVA_HOME=${env.JAVA_HOME}`);
+  if (serial) {
+    console.log(`[gradle] ANDROID_SERIAL=${serial}`);
+  }
   console.log(`[gradle] running: gradlew ${gradleArgs.join(' ')}`);
 
   if (isWindows()) {
@@ -193,18 +197,29 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function ensureDeviceOrStartEmulator(sdkDir, requestedAvd) {
+async function ensureDeviceOrStartEmulator(sdkDir, requestedAvd, usbOnly = false) {
   const adb = resolveAdb(sdkDir);
   let devices = getAdbDevices(adb);
-  let online = devices.find((d) => d.state === 'device');
+  const candidates = usbOnly
+    ? devices.filter((d) => !d.serial.startsWith('emulator-'))
+    : devices;
+
+  let online = candidates.find((d) => d.state === 'device');
   if (online) {
     return { adb, serial: online.serial };
   }
 
-  const unauthorized = devices.find((d) => d.state === 'unauthorized');
+  const unauthorized = candidates.find((d) => d.state === 'unauthorized');
   if (unauthorized) {
     throw new Error(
       `Device ${unauthorized.serial} is unauthorized. Accept the USB debugging prompt on your device and retry.`
+    );
+  }
+
+  if (usbOnly) {
+    throw new Error(
+      'No physical Android device detected over USB. ' +
+        'Connect your phone with a USB data cable, enable Developer options -> USB debugging, and accept the RSA prompt.'
     );
   }
 
@@ -257,23 +272,32 @@ async function ensureDeviceOrStartEmulator(sdkDir, requestedAvd) {
 async function runAndroid(args) {
   let requestedAvd = null;
   let noLaunch = false;
+  let usbOnly = false;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--avd' && args[i + 1]) {
       requestedAvd = args[++i];
     } else if (args[i] === '--no-launch') {
       noLaunch = true;
+    } else if (args[i] === '--usb') {
+      usbOnly = true;
     }
   }
 
   const sdkDir = resolveAndroidSdkDir();
-  const { adb, serial } = await ensureDeviceOrStartEmulator(sdkDir, requestedAvd);
+  const { adb, serial } = await ensureDeviceOrStartEmulator(sdkDir, requestedAvd, usbOnly);
 
-  runGradle([':app:installDebug']);
+  runGradle([':app:installDebug'], serial);
 
   if (!noLaunch) {
     console.log(`[android] Launching ${MAIN_ACTIVITY} on ${serial}...`);
     runSyncOrExit(adb, ['-s', serial, 'shell', 'am', 'start', '-n', MAIN_ACTIVITY]);
   }
+}
+
+function runDevices() {
+  const sdkDir = resolveAndroidSdkDir();
+  const adb = resolveAdb(sdkDir);
+  runSyncOrExit(adb, ['devices', '-l']);
 }
 
 async function runEmulator(args) {
@@ -323,6 +347,9 @@ try {
     case 'android':
       await runAndroid(rest);
       break;
+    case 'devices':
+      runDevices();
+      break;
     case 'emulator':
       await runEmulator(rest);
       break;
@@ -345,6 +372,8 @@ try {
       console.log('Available commands:');
       console.log('  npm start               Build, install, and launch Android app (auto-starts emulator if needed)');
       console.log('  npm run android         Same as npm start');
+      console.log('  npm run android:usb     Build, install, and launch on a USB-connected phone');
+      console.log('  npm run android:devices List connected Android devices/emulators via ADB');
       console.log('  npm run android:build   Assemble Android debug APK');
       console.log('  npm run android:test    Run Android unit tests');
       console.log('  npm run android:lint    Run Android lint');

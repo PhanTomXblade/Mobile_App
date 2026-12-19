@@ -1,5 +1,5 @@
 import {
-  app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, safeStorage, shell, Tray,
+  app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, safeStorage, session, shell, Tray,
   type IpcMainInvokeEvent,
 } from "electron";
 import { execFileSync } from "node:child_process";
@@ -16,6 +16,8 @@ let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let runtime: ConnectorRuntime | null = null;
 let quitting = false;
+let lastTraySignature = "";
+let lastTrayTooltip = "";
 const loginArgs = ["--start-in-tray"];
 
 // Preserve the existing connector profile, paired phones and Windows identity.
@@ -83,8 +85,21 @@ function showWindow() {
 
 function updateTray(state: ConnectorState) {
   if (!tray) return;
-  const tooltip = `CloudPc — ${state.statusLabel}`;
-  tray.setToolTip(tooltip.slice(0, 127));
+  const tooltip = `CloudPc — ${state.statusLabel}`.slice(0, 127);
+  if (tooltip !== lastTrayTooltip) {
+    lastTrayTooltip = tooltip;
+    tray.setToolTip(tooltip);
+  }
+  const signature = JSON.stringify([
+    state.statusLabel,
+    state.startWithPc,
+    state.devices.length,
+    Boolean(state.destinationPath),
+    Boolean(state.error),
+    state.paused,
+  ]);
+  if (signature === lastTraySignature) return;
+  lastTraySignature = signature;
 
   const menu = Menu.buildFromTemplate([
     { label: `CloudPc: ${state.statusLabel}`, enabled: false },
@@ -106,9 +121,15 @@ function updateTray(state: ConnectorState) {
         if (!runtime) return;
         if (runtime.getState().devices.length > 0) {
           const chosen = await pickFolder("Choose a backup folder for this phone");
-          if (chosen) await runtime.createInvite(undefined, chosen).catch(() => {});
+          if (chosen) {
+            await runtime.createInvite(undefined, chosen).catch(err => {
+              dialog.showErrorBox("CloudPc Pairing", err instanceof Error ? err.message : String(err));
+            });
+          }
         } else {
-          await runtime.createInvite().catch(() => {});
+          await runtime.createInvite().catch(err => {
+            dialog.showErrorBox("CloudPc Pairing", err instanceof Error ? err.message : String(err));
+          });
         }
       },
     },
@@ -152,7 +173,7 @@ function createWindow() {
     minWidth: 560,
     minHeight: 560,
     title: "CloudPc",
-    icon: assetPath("cloudpc-tray.png"),
+    icon: assetPath("cloudpc.ico"),
     show: true,
     autoHideMenuBar: true,
     webPreferences: {
@@ -164,6 +185,9 @@ function createWindow() {
   });
 
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.webContents.on("will-attach-webview", event => {
+    event.preventDefault();
+  });
   win.webContents.on("will-navigate", (event, url) => {
     if (url !== pathToFileURL(assetPath("index.html")).href) {
       event.preventDefault();
@@ -243,11 +267,10 @@ function registerIpc() {
     return runtime.setSelectedHost(hostSchema.parse(address));
   });
 
-  handle("connector:createInvite", (replaceDeviceId?: unknown, folderPath?: unknown) => {
+  handle("connector:createInvite", (replaceDeviceId?: unknown) => {
     if (!runtime) throw new Error("Connector not ready");
     const id = replaceDeviceId === undefined ? undefined : uuid.parse(replaceDeviceId);
-    const folder = folderPath === undefined ? undefined : z.string().min(1).max(1024).parse(folderPath);
-    return runtime.createInvite(id, folder);
+    return runtime.createInvite(id);
   });
 
   handle("connector:dismissInvite", () => {
@@ -275,8 +298,11 @@ function registerIpc() {
     return runtime.refreshNetwork();
   });
 
-  handle("connector:copyText", (text: unknown) => {
-    clipboard.writeText(z.string().max(1024).parse(text));
+  handle("connector:copyInviteLink", () => {
+    const link = runtime?.getState().invite?.link;
+    if (!link) return false;
+    clipboard.writeText(link);
+    return true;
   });
 }
 
@@ -345,6 +371,9 @@ async function bootstrap() {
 
   await app.whenReady();
 
+  session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+  session.defaultSession.setPermissionCheckHandler(() => false);
+
   const icon = nativeImage.createFromPath(assetPath("cloudpc-tray.png"));
   tray = new Tray(icon);
   tray.on("click", () => showWindow());
@@ -366,4 +395,7 @@ async function bootstrap() {
   pushState(initialState);
 }
 
-void bootstrap();
+void bootstrap().catch(err => {
+  console.error("Bootstrap failed:", err);
+  app.quit();
+});

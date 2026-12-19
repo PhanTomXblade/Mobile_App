@@ -236,4 +236,49 @@ class GalleryStateMapperTest {
             TransferSpeedTracker.clearAll()
         }
     }
+
+    @Test
+    fun mapsFiltersAndGroupsLargeGalleryOf2500Items() {
+        val base = 1_750_000_000_000L
+        val items = (0 until 2_500).map { idx ->
+            item(
+                id = "media:$idx",
+                isVideo = idx % 10 == 0,
+                dateTakenMs = base - (idx / 25) * 86_400_000L,
+                bucket = if (idx % 3 == 0) "Camera" else "Screenshots",
+            )
+        }
+        val rows = items.take(500).mapIndexed { i, it ->
+            queueRow(it, Phase.SAVED, offset = it.sizeBytes).copy(id = i + 1L)
+        }
+        val tiles = GalleryStateMapper.mapTiles(items, rows)
+        val filters = GalleryStateMapper.buildFilters(tiles)
+        val counts = GalleryStateMapper.countFilters(tiles, filters)
+        val sections = GalleryStateMapper.groupByDate(tiles, nowMillis = base)
+
+        assertEquals(2_500, tiles.size)
+        assertEquals(2_500, counts[GalleryFilter.All])
+        assertEquals(500, counts[GalleryFilter.BackedUp])
+        assertEquals(2_000, counts[GalleryFilter.NotBackedUp])
+        assertEquals(250, counts[GalleryFilter.Videos])
+        assertEquals(100, sections.size)
+        assertEquals("Today", sections.first().title)
+        assertEquals("Yesterday", sections[1].title)
+    }
+
+    @Test
+    fun sortActiveQueuePlacesActiveUploadOnTop() {
+        val rows = listOf(
+            queueRow(item("1"), Phase.PAUSED).copy(id = 1L, blockReason = "Automatic backup settings changed"),
+            queueRow(item("2"), Phase.FAILED).copy(id = 2L),
+            queueRow(item("3"), Phase.QUEUED).copy(id = 3L),
+            queueRow(item("4"), Phase.SAVED).copy(id = 4L),
+            queueRow(item("5"), Phase.CANCELLED).copy(id = 5L),
+            queueRow(item("6"), Phase.UPLOADING, offset = 50L).copy(id = 6L),
+            queueRow(item("7"), Phase.COMMITTING).copy(id = 7L),
+            queueRow(item("8"), Phase.PAUSED, offset = 40L).copy(id = 8L, blockReason = "Paused by user", updatedAt = 200L),
+        )
+        val sorted = GalleryStateMapper.sortActiveQueue(rows)
+        assertEquals(listOf(6L, 7L, 8L, 3L, 1L, 2L), sorted.map { it.id })
+    }
 }

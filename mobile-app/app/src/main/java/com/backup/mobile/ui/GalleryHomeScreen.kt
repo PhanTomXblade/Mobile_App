@@ -1,5 +1,6 @@
 package com.backup.mobile.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -54,6 +55,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.key
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,38 +65,53 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.paging.LoadState
+import androidx.paging.compose.LazyPagingItems
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.backup.mobile.data.GalleryAccessLevel
 import com.backup.mobile.data.GalleryItem
+import com.backup.mobile.data.QueueItemEntity
 import com.backup.mobile.domain.Phase
 import com.backup.mobile.ui.icons.GalleryIcons
 import com.backup.mobile.ui.theme.LocalBackupColors
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GalleryHomeScreen(
     state: GalleryUiState,
+    totalSpeedFlow: Flow<Long> = flowOf(0L),
+    getCachedThumbnail: (String) -> ImageBitmap? = { null },
+    pagedItems: LazyPagingItems<GalleryGridEntry>? = null,
+    queueByMediaId: Map<String, QueueItemEntity> = emptyMap(),
     loadThumbnail: suspend (GalleryItem) -> ImageBitmap?,
     onRequestPermissions: () -> Unit,
     onLoadSampleGallery: () -> Unit,
     onRefreshGallery: () -> Unit,
     onOpenCloudSheet: () -> Unit,
     onOpenQueueTab: () -> Unit,
+    onOpenSettings: () -> Unit,
     onSelectFilter: (GalleryFilter) -> Unit,
     onTileClick: (GalleryTileState) -> Unit,
     onTileLongPress: (GalleryTileState) -> Unit,
     onSelectAllVisible: () -> Unit,
     onClearSelection: () -> Unit,
     onBackUpSelected: () -> Unit,
+    onDeleteSelected: () -> Unit = {},
     onBackUpAll: () -> Unit,
     onBackUpSection: (GalleryDateSection) -> Unit,
+    onBackUpDay: (String) -> Unit,
     onPauseAll: () -> Unit,
     onResumeAll: () -> Unit,
     onRetryFailed: () -> Unit,
 ) {
+    BackHandler(enabled = state.isSelectionMode, onBack = onClearSelection)
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
             // Top bar: either multi-select contextual header or gallery header + cloud status pill.
@@ -105,6 +122,7 @@ fun GalleryHomeScreen(
                     onSelectAll = onSelectAllVisible,
                     destination = state.settings.destinationLabel,
                     onBackup = onBackUpSelected,
+                    onDelete = onDeleteSelected,
                 )
             } else {
                 GalleryTopBar(
@@ -113,6 +131,15 @@ fun GalleryHomeScreen(
                 )
             }
 
+            if (state.accessLevel == GalleryAccessLevel.LIMITED && !state.usingSampleGallery && !state.isSelectionMode) {
+                LimitedAccessBanner(
+                    onManage = onRequestPermissions,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            }
+
+            val pagedRefreshing = pagedItems?.loadState?.refresh is LoadState.Loading
+            val hasPagedItems = (pagedItems?.itemCount ?: 0) > 0
             when {
                 state.accessLevel == GalleryAccessLevel.NOT_GRANTED && !state.usingSampleGallery -> {
                     PermissionEmptyState(
@@ -120,7 +147,7 @@ fun GalleryHomeScreen(
                         onLoadSampleGallery = onLoadSampleGallery,
                     )
                 }
-                state.isLoadingGallery && state.allTiles.isEmpty() -> {
+                (state.isLoadingGallery || pagedRefreshing) && state.allTiles.isEmpty() && !hasPagedItems -> {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             CircularProgressIndicator()
@@ -129,28 +156,45 @@ fun GalleryHomeScreen(
                         }
                     }
                 }
-                state.allTiles.isEmpty() -> {
+                pagedItems?.loadState?.refresh is LoadState.Error && !state.usingSampleGallery && !hasPagedItems -> {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        Text("Couldn’t load your gallery.")
+                        TextButton(onClick = { pagedItems.retry() }) { Text("Retry") }
+                    }
+                }
+                state.selectedFilter == GalleryFilter.All && state.allTiles.isEmpty() && !hasPagedItems -> {
                     EmptyGalleryState(
                         onRefresh = onRefreshGallery,
                         onLoadSampleGallery = onLoadSampleGallery,
                     )
                 }
                 else -> {
-                    GalleryContentGrid(
-                        state = state,
-                        loadThumbnail = loadThumbnail,
-                        onRequestPermissions = onRequestPermissions,
-                        onOpenCloudSheet = onOpenCloudSheet,
-                        onOpenQueueTab = onOpenQueueTab,
-                        onSelectFilter = onSelectFilter,
-                        onTileClick = onTileClick,
-                        onTileLongPress = onTileLongPress,
-                        onBackUpAll = onBackUpAll,
-                        onBackUpSection = onBackUpSection,
-                        onPauseAll = onPauseAll,
-                        onResumeAll = onResumeAll,
-                        onRetryFailed = onRetryFailed,
-                    )
+                    key(state.selectedFilter) {
+                        GalleryContentGrid(
+                            state = state,
+                            totalSpeedFlow = totalSpeedFlow,
+                            getCachedThumbnail = getCachedThumbnail,
+                            pagedItems = pagedItems,
+                            queueByMediaId = queueByMediaId,
+                            loadThumbnail = loadThumbnail,
+                            onOpenCloudSheet = onOpenCloudSheet,
+                            onOpenQueueTab = onOpenQueueTab,
+                            onOpenSettings = onOpenSettings,
+                            onSelectFilter = onSelectFilter,
+                            onTileClick = onTileClick,
+                            onTileLongPress = onTileLongPress,
+                            onBackUpAll = onBackUpAll,
+                            onBackUpSection = onBackUpSection,
+                            onBackUpDay = onBackUpDay,
+                            onPauseAll = onPauseAll,
+                            onResumeAll = onResumeAll,
+                            onRetryFailed = onRetryFailed,
+                        )
+                    }
                 }
             }
         }
@@ -186,21 +230,6 @@ private fun GalleryTopBar(
         CloudBannerState.OFFLINE, CloudBannerState.NEEDS_ATTENTION -> GalleryIcons.CloudOff
         CloudBannerState.PENDING_BACKUP, CloudBannerState.EMPTY -> GalleryIcons.CloudUpload
     }
-    val shortStatus = when (summary.state) {
-        CloudBannerState.ALL_BACKED_UP -> "Synced"
-        CloudBannerState.UPLOADING -> if (summary.speedBytesPerSec > 0L) {
-            GalleryStateMapper.formatSpeed(summary.speedBytesPerSec)
-        } else {
-            "Uploading"
-        }
-        CloudBannerState.VERIFYING -> "Verifying"
-        CloudBannerState.COMMITTING -> "Saving"
-        CloudBannerState.PAUSED -> "Paused"
-        CloudBannerState.OFFLINE -> "Offline"
-        CloudBannerState.NEEDS_ATTENTION -> "${summary.failedCount} error"
-        CloudBannerState.PENDING_BACKUP -> "${summary.remainingCount} left"
-        CloudBannerState.EMPTY -> "Cloud"
-    }
 
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val compact = maxWidth < 300.dp * LocalDensity.current.fontScale
@@ -232,23 +261,17 @@ private fun GalleryTopBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                 ) {
-                    if (summary.state == CloudBannerState.UPLOADING ||
-                        summary.state == CloudBannerState.VERIFYING ||
-                        summary.state == CloudBannerState.COMMITTING
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = pillContent,
-                        )
-                    } else {
-                        Icon(
-                            imageVector = pillIcon,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
+                    Icon(
+                        imageVector = pillIcon,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    if (!compact) {
+                        Text(
+                            if (summary.state == CloudBannerState.ALL_BACKED_UP) "Backed up" else "Backup details",
+                            style = MaterialTheme.typography.labelLarge,
                         )
                     }
-                    if (!compact) Text(shortStatus, style = MaterialTheme.typography.labelLarge)
                 }
             }
         }
@@ -262,6 +285,7 @@ private fun SelectionTopBar(
     onSelectAll: () -> Unit,
     destination: String,
     onBackup: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val compact = maxWidth < 410.dp * LocalDensity.current.fontScale
@@ -279,9 +303,12 @@ private fun SelectionTopBar(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            IconButton(onClick = onDelete, modifier = Modifier.size(48.dp)) {
+                Icon(GalleryIcons.Delete, contentDescription = "Delete selected")
+            }
             if (compact) {
                 IconButton(onClick = onSelectAll, modifier = Modifier.size(48.dp)) {
-                    Icon(GalleryIcons.CheckCircle, contentDescription = "Select all")
+                    Icon(GalleryIcons.CheckCircle, contentDescription = "Select loaded items")
                 }
                 FilledTonalButton(
                     onClick = onBackup,
@@ -291,7 +318,7 @@ private fun SelectionTopBar(
                     Icon(GalleryIcons.CloudUpload, contentDescription = "Back up to $destination")
                 }
             } else {
-                TextButton(onClick = onSelectAll, modifier = Modifier.heightIn(min = 48.dp)) { Text("Select all") }
+                TextButton(onClick = onSelectAll, modifier = Modifier.heightIn(min = 48.dp)) { Text("Select loaded") }
                 Button(onClick = onBackup, modifier = Modifier.heightIn(min = 48.dp)) { Text("Back up") }
             }
         }
@@ -301,15 +328,20 @@ private fun SelectionTopBar(
 @Composable
 private fun GalleryContentGrid(
     state: GalleryUiState,
+    totalSpeedFlow: Flow<Long>,
+    getCachedThumbnail: (String) -> ImageBitmap?,
+    pagedItems: LazyPagingItems<GalleryGridEntry>?,
+    queueByMediaId: Map<String, QueueItemEntity>,
     loadThumbnail: suspend (GalleryItem) -> ImageBitmap?,
-    onRequestPermissions: () -> Unit,
     onOpenCloudSheet: () -> Unit,
     onOpenQueueTab: () -> Unit,
+    onOpenSettings: () -> Unit,
     onSelectFilter: (GalleryFilter) -> Unit,
     onTileClick: (GalleryTileState) -> Unit,
     onTileLongPress: (GalleryTileState) -> Unit,
     onBackUpAll: () -> Unit,
     onBackUpSection: (GalleryDateSection) -> Unit,
+    onBackUpDay: (String) -> Unit,
     onPauseAll: () -> Unit,
     onResumeAll: () -> Unit,
     onRetryFailed: () -> Unit,
@@ -324,53 +356,48 @@ private fun GalleryContentGrid(
         modifier = Modifier.fillMaxSize(),
     ) {
         if (state.isSelectionMode) {
-            item(span = { GridItemSpan(maxLineSpan) }, key = "selection-target") {
+            item(span = { GridItemSpan(maxLineSpan) }, key = "selection-target", contentType = "selection") {
                 Text(
                     "Upload to ${state.settings.destinationLabel}",
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }
-        }
-        // Cloud sync status banner (full width)
-        item(span = { GridItemSpan(maxLineSpan) }, key = "cloud-status-card") {
-            CloudSyncBannerCard(
-                summary = state.cloudSummary,
-                autoBackupEnabled = state.settings.autoBackupEnabled,
-                onOpenCloudSheet = onOpenCloudSheet,
-                onOpenQueueTab = onOpenQueueTab,
-                onBackUpAll = onBackUpAll,
-                onPauseAll = onPauseAll,
-                onResumeAll = onResumeAll,
-                onRetryFailed = onRetryFailed,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-            )
-        }
-
-        // Limited photo access banner (Android 14+ partial access)
-        if (state.accessLevel == GalleryAccessLevel.LIMITED) {
-            item(span = { GridItemSpan(maxLineSpan) }, key = "limited-access-banner") {
-                LimitedAccessBanner(
-                    onManage = onRequestPermissions,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+        } else if (state.cloudSummary.state != CloudBannerState.ALL_BACKED_UP && !state.usingSampleGallery) {
+            item(span = { GridItemSpan(maxLineSpan) }, key = "cloud-status-card", contentType = "banner") {
+                CloudSyncBannerCard(
+                    summary = state.cloudSummary,
+                    needsPairing = state.pairedPc == null,
+                    totalSpeedFlow = totalSpeedFlow,
+                    onOpenCloudSheet = onOpenCloudSheet,
+                    onOpenQueueTab = onOpenQueueTab,
+                    onOpenSettings = onOpenSettings,
+                    onBackUpAll = onBackUpAll,
+                    onPauseAll = onPauseAll,
+                    onResumeAll = onResumeAll,
+                    onRetryFailed = onRetryFailed,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                 )
             }
         }
 
         // Album / cloud status filter chips
-        item(span = { GridItemSpan(maxLineSpan) }, key = "filter-chips") {
+        item(span = { GridItemSpan(maxLineSpan) }, key = "filter-chips", contentType = "filters") {
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(state.filters, key = { it.label }) { filter ->
-                    val count = GalleryStateMapper.applyFilter(state.allTiles, filter).size
+                items(state.filters, key = {
+                    if (it is GalleryFilter.Album) "album:${it.bucketName}" else "filter:${it.label}"
+                }) { filter ->
+                    val count = state.filterCounts[filter]
                     FilterChip(
                         selected = state.selectedFilter == filter,
                         onClick = { onSelectFilter(filter) },
+                        enabled = !state.isSelectionMode,
                         label = {
                             Text(
-                                text = "${filter.label} ($count)",
+                                text = if (count == null) filter.label else "${filter.label} ($count)",
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -390,8 +417,79 @@ private fun GalleryContentGrid(
             }
         }
 
-        if (state.sections.isEmpty()) {
-            item(span = { GridItemSpan(maxLineSpan) }, key = "filter-empty") {
+        val usePaging = pagedItems != null && !state.usingSampleGallery &&
+            pagedItems.itemCount > 0
+
+        if (usePaging) {
+            if (pagedItems.loadState.refresh is LoadState.Error) {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "refresh-retry") {
+                    TextButton(onClick = { pagedItems.retry() }, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Retry refreshing photos and videos")
+                    }
+                }
+            }
+            items(
+                count = pagedItems.itemCount,
+                span = { idx ->
+                    if (pagedItems.peek(idx) is GalleryGridEntry.DateHeader) GridItemSpan(maxLineSpan) else GridItemSpan(1)
+                },
+                key = { idx ->
+                    when (val entry = pagedItems.peek(idx)) {
+                        is GalleryGridEntry.DateHeader -> "pheader-${entry.key}"
+                        is GalleryGridEntry.MediaItem -> entry.item.mediaId
+                        null -> "paging-$idx"
+                    }
+                },
+                contentType = { idx ->
+                    if (pagedItems.peek(idx) is GalleryGridEntry.DateHeader) "header" else "tile"
+                },
+            ) { idx ->
+                when (val entry = pagedItems[idx]) {
+                    is GalleryGridEntry.DateHeader -> {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = entry.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (state.selectedFilter == GalleryFilter.NotBackedUp) {
+                                TextButton(
+                                    onClick = { onBackUpDay(entry.key) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) { Text("Back up this day") }
+                            }
+                        }
+                    }
+                    is GalleryGridEntry.MediaItem -> {
+                        val item = entry.item
+                        val row = queueByMediaId[item.mediaId]?.takeIf { it.sourceVersion == item.sourceVersion }
+                        val tile = remember(item, row) { GalleryStateMapper.mapTile(item, row) }
+                        GalleryGridTile(
+                            tile = tile,
+                            selected = item.mediaId in state.selectedMediaIds,
+                            selectionMode = state.isSelectionMode,
+                            getCachedThumbnail = getCachedThumbnail,
+                            loadThumbnail = loadThumbnail,
+                            onClick = { onTileClick(tile) },
+                            onLongPress = { onTileLongPress(tile) },
+                        )
+                    }
+                    null -> Unit
+                }
+            }
+            if (pagedItems.loadState.append is LoadState.Error) {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "paging-retry") {
+                    TextButton(onClick = { pagedItems.retry() }) { Text("Retry loading photos and videos") }
+                }
+            }
+        } else if (state.sections.isEmpty()) {
+            item(span = { GridItemSpan(maxLineSpan) }, key = "filter-empty", contentType = "empty") {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -407,7 +505,7 @@ private fun GalleryContentGrid(
             }
         } else {
             state.sections.forEach { section ->
-                item(span = { GridItemSpan(maxLineSpan) }, key = "header-${section.key}") {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "header-${section.key}", contentType = "header") {
                     DateSectionHeader(
                         section = section,
                         onBackUpSection = { onBackUpSection(section) },
@@ -416,11 +514,13 @@ private fun GalleryContentGrid(
                 items(
                     items = section.items,
                     key = { it.item.mediaId },
+                    contentType = { "tile" },
                 ) { tile ->
                     GalleryGridTile(
                         tile = tile,
                         selected = tile.item.mediaId in state.selectedMediaIds,
                         selectionMode = state.isSelectionMode,
+                        getCachedThumbnail = getCachedThumbnail,
                         loadThumbnail = loadThumbnail,
                         onClick = { onTileClick(tile) },
                         onLongPress = { onTileLongPress(tile) },
@@ -435,9 +535,11 @@ private fun GalleryContentGrid(
 @Composable
 private fun CloudSyncBannerCard(
     summary: CloudSummary,
-    autoBackupEnabled: Boolean,
+    needsPairing: Boolean,
+    totalSpeedFlow: Flow<Long>,
     onOpenCloudSheet: () -> Unit,
     onOpenQueueTab: () -> Unit,
+    onOpenSettings: () -> Unit,
     onBackUpAll: () -> Unit,
     onPauseAll: () -> Unit,
     onResumeAll: () -> Unit,
@@ -445,164 +547,63 @@ private fun CloudSyncBannerCard(
     modifier: Modifier = Modifier,
 ) {
     val semantic = LocalBackupColors.current
-    val containerColor = when (summary.tone) {
-        SemanticTone.VERIFIED -> semantic.verifiedContainer
-        SemanticTone.TRANSFERRING -> semantic.transferringContainer
-        SemanticTone.WAITING -> semantic.waitingContainer
-        SemanticTone.FAILED -> semantic.failedContainer
-        SemanticTone.NEUTRAL -> MaterialTheme.colorScheme.surfaceVariant
+    val (containerColor, contentColor) = when (summary.tone) {
+        SemanticTone.VERIFIED -> semantic.verifiedContainer to semantic.onVerifiedContainer
+        SemanticTone.TRANSFERRING -> semantic.transferringContainer to semantic.onTransferringContainer
+        SemanticTone.WAITING -> semantic.waitingContainer to semantic.onWaitingContainer
+        SemanticTone.FAILED -> semantic.failedContainer to semantic.onFailedContainer
+        SemanticTone.NEUTRAL -> MaterialTheme.colorScheme.surfaceVariant to MaterialTheme.colorScheme.onSurfaceVariant
     }
-    val contentColor = when (summary.tone) {
-        SemanticTone.VERIFIED -> semantic.onVerifiedContainer
-        SemanticTone.TRANSFERRING -> semantic.onTransferringContainer
-        SemanticTone.WAITING -> semantic.onWaitingContainer
-        SemanticTone.FAILED -> semantic.onFailedContainer
-        SemanticTone.NEUTRAL -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    val accentColor = when (summary.tone) {
-        SemanticTone.VERIFIED -> semantic.verified
-        SemanticTone.TRANSFERRING -> semantic.transferring
-        SemanticTone.WAITING -> semantic.waiting
-        SemanticTone.FAILED -> semantic.failed
-        SemanticTone.NEUTRAL -> MaterialTheme.colorScheme.primary
-    }
-    val icon = when (summary.state) {
-        CloudBannerState.ALL_BACKED_UP -> GalleryIcons.CloudDone
-        CloudBannerState.UPLOADING, CloudBannerState.VERIFYING, CloudBannerState.COMMITTING -> GalleryIcons.CloudUpload
-        CloudBannerState.PAUSED -> GalleryIcons.Pause
-        CloudBannerState.OFFLINE, CloudBannerState.NEEDS_ATTENTION -> GalleryIcons.CloudOff
-        CloudBannerState.PENDING_BACKUP, CloudBannerState.EMPTY -> GalleryIcons.CloudUpload
+    val (actionLabel, onAction) = when (summary.state) {
+        CloudBannerState.UPLOADING -> "Open queue" to onOpenQueueTab
+        CloudBannerState.VERIFYING, CloudBannerState.COMMITTING -> "View progress" to onOpenQueueTab
+        CloudBannerState.PAUSED -> "Resume" to onResumeAll
+        CloudBannerState.NEEDS_ATTENTION -> "Retry failed" to onRetryFailed
+        CloudBannerState.PENDING_BACKUP -> "Back up all" to onBackUpAll
+        CloudBannerState.OFFLINE -> "Connection details" to onOpenCloudSheet
+        CloudBannerState.EMPTY, CloudBannerState.ALL_BACKED_UP ->
+            (if (needsPairing) "Pair PC" else "Open settings") to onOpenSettings
     }
 
-    Card(
-        onClick = onOpenCloudSheet,
-        colors = CardDefaults.cardColors(containerColor = containerColor, contentColor = contentColor),
+    Surface(
+        color = containerColor,
+        contentColor = contentColor,
         shape = RoundedCornerShape(16.dp),
         modifier = modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(14.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Surface(
-                    shape = CircleShape,
-                    color = contentColor.copy(alpha = 0.12f),
-                    modifier = Modifier.size(40.dp),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = icon,
-                            contentDescription = null,
-                            tint = accentColor,
-                            modifier = Modifier.size(22.dp),
-                        )
-                    }
-                }
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = summary.title,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = summary.subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = contentColor.copy(alpha = 0.85f),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            // Live upload or verification progress bar
-            if (summary.state == CloudBannerState.UPLOADING ||
-                summary.state == CloudBannerState.VERIFYING ||
-                summary.state == CloudBannerState.COMMITTING
-            ) {
-                Spacer(Modifier.height(10.dp))
-                if (summary.progress != null && summary.state == CloudBannerState.UPLOADING) {
-                    LinearProgressIndicator(
-                        progress = { summary.progress },
-                        color = accentColor,
-                        trackColor = contentColor.copy(alpha = 0.15f),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(3.dp)),
-                    )
-                } else {
-                    LinearProgressIndicator(
-                        color = accentColor,
-                        trackColor = contentColor.copy(alpha = 0.15f),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(3.dp)),
-                    )
-                }
-            }
-
-            // Inline cloud actions row
-            Spacer(Modifier.height(8.dp))
-            FlowRow(
-                verticalArrangement = Arrangement.Center,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(
-                    text = if (autoBackupEnabled) "Auto-backup: On" else "Auto-backup: Off",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = contentColor.copy(alpha = 0.85f),
-                    modifier = Modifier.align(Alignment.CenterVertically).padding(end = 8.dp),
+        Column(Modifier.padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 4.dp)) {
+            Text(summary.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            val progress = summary.progress
+            val uploading = summary.state == CloudBannerState.UPLOADING
+            val speed = if (uploading && progress != null && progress < 1f) {
+                totalSpeedFlow.collectAsStateWithLifecycle(initialValue = 0L).value
+            } else 0L
+            Text(
+                text = if (speed > 0L) "${summary.subtitle} · ${GalleryStateMapper.formatSpeed(speed)}" else summary.subtitle,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (uploading && progress != null) {
+                LinearProgressIndicator(
+                    progress = { progress },
+                    color = contentColor,
+                    trackColor = contentColor.copy(alpha = 0.16f),
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                 )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    when (summary.state) {
-                        CloudBannerState.UPLOADING -> {
-                            TextButton(onClick = onOpenQueueTab, modifier = Modifier.heightIn(min = 48.dp)) {
-                                Text("Queue", color = contentColor)
-                            }
-                            FilledTonalButton(onClick = onPauseAll, modifier = Modifier.heightIn(min = 48.dp)) {
-                                Text("Pause")
-                            }
-                        }
-                        CloudBannerState.VERIFYING, CloudBannerState.COMMITTING -> {
-                            TextButton(onClick = onOpenQueueTab, modifier = Modifier.heightIn(min = 48.dp)) {
-                                Text("View progress", color = contentColor)
-                            }
-                        }
-                        CloudBannerState.PAUSED -> {
-                            FilledTonalButton(onClick = onResumeAll, modifier = Modifier.heightIn(min = 48.dp)) {
-                                Text("Resume")
-                            }
-                        }
-                        CloudBannerState.NEEDS_ATTENTION -> {
-                            FilledTonalButton(onClick = onRetryFailed, modifier = Modifier.heightIn(min = 48.dp)) {
-                                Text("Retry failed")
-                            }
-                        }
-                        CloudBannerState.PENDING_BACKUP -> {
-                            FilledTonalButton(onClick = onBackUpAll, modifier = Modifier.heightIn(min = 48.dp)) {
-                                Text("Back up all")
-                            }
-                        }
-                        CloudBannerState.OFFLINE -> {
-                            TextButton(onClick = onOpenCloudSheet, modifier = Modifier.heightIn(min = 48.dp)) {
-                                Text("Details", color = contentColor)
-                            }
-                        }
-                        CloudBannerState.ALL_BACKED_UP, CloudBannerState.EMPTY -> {
-                            TextButton(onClick = onOpenCloudSheet, modifier = Modifier.heightIn(min = 48.dp)) {
-                                Text("Cloud settings", color = contentColor)
-                            }
-                        }
+            }
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            ) {
+                if (uploading) {
+                    TextButton(onClick = onPauseAll, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Pause all", color = contentColor)
                     }
+                }
+                TextButton(
+                    onClick = onAction,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text(actionLabel, color = contentColor)
                 }
             }
         }
@@ -685,21 +686,24 @@ private fun GalleryGridTile(
     tile: GalleryTileState,
     selected: Boolean,
     selectionMode: Boolean,
+    getCachedThumbnail: (String) -> ImageBitmap?,
     loadThumbnail: suspend (GalleryItem) -> ImageBitmap?,
     onClick: () -> Unit,
     onLongPress: () -> Unit,
 ) {
-    var bitmap by remember(tile.item.mediaId) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(tile.item.mediaId) {
-        bitmap = loadThumbnail(tile.item)
+    var bitmap by remember(tile.item.mediaId) {
+        mutableStateOf(if (tile.item.isSample) null else getCachedThumbnail(tile.item.mediaId))
     }
-
+    LaunchedEffect(tile.item.mediaId) {
+        if (bitmap == null && !tile.item.isSample) {
+            bitmap = loadThumbnail(tile.item)
+        }
+    }
     val tileDescription = buildString {
         append(if (tile.item.isVideo) "Video " else "Photo ")
         append(tile.item.displayName)
         append(", ")
         append(tile.statusLabel)
-        if (selected) append(", selected")
     }
 
     val innerPadding = if (selected) 5.dp else 0.dp
@@ -707,10 +711,14 @@ private fun GalleryGridTile(
         modifier = Modifier
             .aspectRatio(1f)
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .semantics { contentDescription = tileDescription }
+            .semantics {
+                contentDescription = tileDescription
+                if (selectionMode) this.selected = selected
+            }
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongPress,
+                onLongClickLabel = "Select item",
             ),
     ) {
         Box(
@@ -737,19 +745,6 @@ private fun GalleryGridTile(
             } else {
                 SampleOrPlaceholderTile(item = tile.item)
             }
-
-            // Subtle bottom gradient scrim so cloud status badges stay readable over bright photos.
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .heightIn(min = 34.dp)
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.45f)),
-                        ),
-                    ),
-            )
 
             // Video duration badge (top-end)
             if (tile.item.isVideo) {
@@ -835,7 +830,7 @@ private fun CloudTileBadge(
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = GalleryIcons.CloudDone,
-                        contentDescription = "Backed up",
+                        contentDescription = null,
                         modifier = Modifier.size(14.dp),
                     )
                 }
@@ -861,15 +856,12 @@ private fun CloudTileBadge(
         Phase.CHECKING_SAVED_FILE, Phase.COMMITTING -> {
             Surface(
                 shape = CircleShape,
-                color = semantic.transferring.copy(alpha = 0.92f),
+                color = semantic.transferringContainer,
+                contentColor = semantic.onTransferringContainer,
                 modifier = modifier.size(26.dp),
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(
-                        color = Color.White,
-                        strokeWidth = 2.5.dp,
-                        modifier = Modifier.size(16.dp),
-                    )
+                    Icon(GalleryIcons.SyncQueue, contentDescription = null, modifier = Modifier.size(14.dp))
                 }
             }
         }
@@ -883,7 +875,7 @@ private fun CloudTileBadge(
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = if (tile.phase == Phase.PAUSED) GalleryIcons.Pause else GalleryIcons.SyncQueue,
-                        contentDescription = tile.statusLabel,
+                        contentDescription = null,
                         modifier = Modifier.size(14.dp),
                     )
                 }
@@ -899,7 +891,7 @@ private fun CloudTileBadge(
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = GalleryIcons.CloudOff,
-                        contentDescription = "Needs attention",
+                        contentDescription = null,
                         modifier = Modifier.size(14.dp),
                     )
                 }
@@ -915,7 +907,7 @@ private fun CloudTileBadge(
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = GalleryIcons.CloudOff,
-                        contentDescription = "Not backed up",
+                        contentDescription = null,
                         modifier = Modifier.size(13.dp),
                     )
                 }
@@ -1009,13 +1001,13 @@ private fun PermissionEmptyState(
                 }
                 Spacer(Modifier.height(16.dp))
                 Text(
-                    text = "Your Gallery & Cloud Backup",
+                    text = "Access your photo library",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = "Allow access to photos and videos to browse your gallery by date and automatically back up to your PC with verified receipts.",
+                    text = "Choose which photos and videos you want to view and back up to your PC.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

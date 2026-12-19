@@ -9,13 +9,13 @@ export type ConnectorApi = {
   setPaused: (paused: boolean) => Promise<ConnectorState>;
   setStartWithPc: (enabled: boolean) => Promise<ConnectorState>;
   setHost: (address: string) => Promise<ConnectorState>;
-  createInvite: (replaceDeviceId?: string, folderPath?: string) => Promise<ConnectorState>;
+  createInvite: (replaceDeviceId?: string) => Promise<ConnectorState>;
   dismissInvite: () => Promise<ConnectorState>;
   resolveApproval: (approved: boolean) => Promise<ConnectorState>;
   revokeDevice: (id: string) => Promise<ConnectorState>;
   runCleanup: () => Promise<{ removed: number; state: ConnectorState }>;
   refresh: () => Promise<ConnectorState>;
-  copyText: (text: string) => Promise<void>;
+  copyInviteLink: () => Promise<boolean>;
   onState: (listener: (state: ConnectorState) => void) => () => void;
 };
 
@@ -27,13 +27,13 @@ const api: ConnectorApi = {
   setPaused: paused => ipcRenderer.invoke("connector:setPaused", paused),
   setStartWithPc: enabled => ipcRenderer.invoke("connector:setStartWithPc", enabled),
   setHost: address => ipcRenderer.invoke("connector:setHost", address),
-  createInvite: (replaceDeviceId, folderPath) => ipcRenderer.invoke("connector:createInvite", replaceDeviceId, folderPath),
+  createInvite: replaceDeviceId => ipcRenderer.invoke("connector:createInvite", replaceDeviceId),
   dismissInvite: () => ipcRenderer.invoke("connector:dismissInvite"),
   resolveApproval: approved => ipcRenderer.invoke("connector:resolveApproval", approved),
   revokeDevice: id => ipcRenderer.invoke("connector:revokeDevice", id),
   runCleanup: () => ipcRenderer.invoke("connector:runCleanup"),
   refresh: () => ipcRenderer.invoke("connector:refresh"),
-  copyText: text => ipcRenderer.invoke("connector:copyText", text),
+  copyInviteLink: () => ipcRenderer.invoke("connector:copyInviteLink"),
   onState: listener => {
     const handler = (_event: IpcRendererEvent, state: ConnectorState) => listener(state);
     ipcRenderer.on("connector:state", handler);

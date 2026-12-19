@@ -1,6 +1,9 @@
 package com.backup.mobile.ui
 
+import android.app.Activity
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -54,13 +57,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,15 +73,22 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.paging.compose.collectAsLazyPagingItems
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import com.backup.mobile.data.GalleryItem
 import com.backup.mobile.data.HistoryEntity
 import com.backup.mobile.data.QueueItemEntity
 import com.backup.mobile.domain.Phase
 import com.backup.mobile.data.UploadMode
 import com.backup.mobile.ui.icons.GalleryIcons
 import com.backup.mobile.ui.theme.LocalBackupColors
+import kotlinx.coroutines.flow.Flow
 import java.text.DateFormat
 import java.util.Date
 
@@ -88,12 +99,12 @@ fun BackupApp(vm: MainViewModel) {
     var showCloudSheet by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
 
-    val uiState by vm.uiState.collectAsState()
-    val computers by vm.computers.collectAsState()
-    val manual by vm.manualRequest.collectAsState()
-    val queue by vm.queue.collectAsState()
-    val history by vm.history.collectAsState()
-    val queueBadgeCount by vm.activeQueueBadgeCount.collectAsState()
+    val uiState by vm.uiState.collectAsStateWithLifecycle()
+    val pagedItems = if (tab == 0) vm.pagedGallery.collectAsLazyPagingItems() else null
+    val queueByMediaId = if (tab == 0) vm.queueByMediaId.collectAsStateWithLifecycle().value else emptyMap()
+    val manual by vm.manualRequest.collectAsStateWithLifecycle()
+    val queueBadgeCount by vm.activeQueueBadgeCount.collectAsStateWithLifecycle()
+    val screenState = rememberSaveableStateHolder()
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(uiState.snackbarMessage) {
@@ -108,11 +119,46 @@ fun BackupApp(vm: MainViewModel) {
         vm.onPermissionsResult()
     }
 
+    val deleteConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        vm.onDeleteConsentResult(result.resultCode == Activity.RESULT_OK)
+    }
+
+    val pendingDeleteConsent by vm.pendingDeleteConsent.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingDeleteConsent) {
+        val req = pendingDeleteConsent ?: return@LaunchedEffect
+        deleteConsentLauncher.launch(IntentSenderRequest.Builder(req.intentSender).build())
+    }
+
+    var pendingLegacyDeleteItems by remember { mutableStateOf<List<GalleryItem>?>(null) }
+    fun triggerDelete(items: List<GalleryItem>) {
+        if (items.isEmpty()) return
+        if (Build.VERSION.SDK_INT >= 30) {
+            vm.deleteItems(items)
+        } else {
+            pendingLegacyDeleteItems = items
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME &&
+                vm.mediaSource.checkAccessLevel() != vm.uiState.value.accessLevel
+            ) {
+                vm.onPermissionsResult()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     Box(Modifier.fillMaxSize()) {
-        BoxWithConstraints(Modifier.fillMaxSize()) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
         val scale = LocalDensity.current.fontScale
-            val useRail = maxWidth >= 600.dp || (maxWidth >= 440.dp && maxHeight < 420.dp)
-            val iconsOnly = if (useRail) maxHeight < 360.dp || scale > 1.25f else maxWidth < 252.dp * scale || maxHeight < 300.dp
+        val useRail = maxWidth >= 600.dp || (maxWidth >= 440.dp && maxHeight < 420.dp)
+        val iconsOnly = if (useRail) maxHeight < 360.dp || scale > 1.25f else maxWidth < 252.dp * scale || maxHeight < 300.dp
 
         @Composable
         fun queueBadgeIcon() {
@@ -123,16 +169,19 @@ fun BackupApp(vm: MainViewModel) {
                     }
                 },
             ) {
-                Icon(GalleryIcons.HistoryClock, contentDescription = if (iconsOnly) "History" else null)
+                Icon(GalleryIcons.CloudUpload, contentDescription = if (iconsOnly) "Backups" else null)
             }
         }
 
         Scaffold(
-                contentWindowInsets = WindowInsets.safeDrawing,
+            containerColor = MaterialTheme.colorScheme.background,
+            contentWindowInsets = WindowInsets.safeDrawing,
             snackbarHost = { SnackbarHost(snackbarHostState) },
             bottomBar = {
                 if (!useRail) {
-                    NavigationBar {
+                    NavigationBar(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                    ) {
                         NavigationBarItem(
                             selected = tab == 0,
                             onClick = { tab = 0 },
@@ -144,7 +193,7 @@ fun BackupApp(vm: MainViewModel) {
                             selected = tab == 1,
                             onClick = { tab = 1 },
                             icon = { queueBadgeIcon() },
-                            label = if (iconsOnly) null else ({ Text("History") }),
+                            label = if (iconsOnly) null else ({ Text("Backups") }),
                             modifier = Modifier.heightIn(min = 48.dp),
                         )
                         NavigationBarItem(
@@ -166,6 +215,7 @@ fun BackupApp(vm: MainViewModel) {
             ) {
                 if (useRail) {
                     NavigationRail(
+                        containerColor = MaterialTheme.colorScheme.surface,
                         modifier = Modifier
                             .fillMaxHeight()
                             .verticalScroll(rememberScrollState()),
@@ -181,7 +231,7 @@ fun BackupApp(vm: MainViewModel) {
                             selected = tab == 1,
                             onClick = { tab = 1 },
                             icon = { queueBadgeIcon() },
-                            label = if (iconsOnly) null else ({ Text("History") }),
+                            label = if (iconsOnly) null else ({ Text("Backups") }),
                         )
                         NavigationRailItem(
                             selected = tab == 2,
@@ -196,79 +246,106 @@ fun BackupApp(vm: MainViewModel) {
                         .weight(1f)
                         .fillMaxHeight(),
                 ) {
-                    when (tab) {
-                        0 -> GalleryHomeScreen(
-                            state = uiState,
-                            loadThumbnail = vm::loadThumbnail,
-                            onRequestPermissions = {
-                                permissionLauncher.launch(vm.mediaSource.requiredPermissions())
-                            },
-                            onLoadSampleGallery = vm::loadSampleGallery,
-                            onRefreshGallery = vm::refreshGallery,
-                            onOpenCloudSheet = { showCloudSheet = true },
-                            onOpenQueueTab = { tab = 1 },
-                            onSelectFilter = vm::selectFilter,
-                            onTileClick = { tile ->
-                                if (uiState.isSelectionMode) {
-                                    vm.toggleSelection(tile.item.mediaId)
-                                } else {
-                                    vm.openViewer(tile.item.mediaId)
-                                }
-                            },
-                            onTileLongPress = { tile -> vm.toggleSelection(tile.item.mediaId) },
-                            onSelectAllVisible = vm::selectAllVisible,
-                            onClearSelection = vm::clearSelection,
-                            onBackUpSelected = vm::backUpSelected,
-                            onBackUpAll = vm::backUpAllPending,
-                            onBackUpSection = vm::backUpSection,
-                            onPauseAll = vm::pauseAll,
-                            onResumeAll = vm::resumeAll,
-                            onRetryFailed = vm::retryAllFailed,
-                        )
-                        1 -> UploadHistoryScreen(
-                            destination = uiState.pairedPc?.takeIf { computers.size > 1 }?.let { "${it.pcName} · ${it.host}" },
-                            queue = queue,
-                            history = history,
-                            itemSpeeds = uiState.itemSpeeds,
-                            onVerify = vm::verifyHistory,
-                            summary = uiState.cloudSummary,
-                            onBackUpAll = vm::backUpAllPending,
-                            onPauseAll = vm::pauseAll,
-                            onResumeAll = vm::resumeAll,
-                            onRetryFailed = vm::retryAllFailed,
-                            onPauseItem = vm::pauseItem,
-                            onResumeItem = vm::resumeItem,
-                            onCancelItem = vm::cancelItem,
-                        )
-                        else -> CloudSettingsScreen(
-                            settings = uiState.settings,
-                            onToggleAutoBackup = vm::setAutoBackup,
-                            onToggleWifiOnly = vm::setWifiOnly,
-                            onToggleChargingOnly = vm::setChargingOnly,
-                            onSelectScope = vm::setBackupScope,
-                            onMediaTypes = vm::setMediaTypes,
-                            onUploadMode = vm::setUploadMode,
-                            computers = computers,
-                            onSelectPc = vm::selectPc,
-                            paired = uiState.pairedPc,
-                            pairing = uiState.pairing,
-                            connection = uiState.connection,
-                            onScanQr = {
-                                val options = GmsBarcodeScannerOptions.Builder()
-                                    .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
-                                    .build()
-                                GmsBarcodeScanning.getClient(context, options).startScan()
-                                    .addOnSuccessListener { vm.startPairing(it.rawValue) }
-                                    .addOnFailureListener {
-                                        vm.reportPairingError("The scanner isn't available. Use \"Enter pairing link instead\".")
+                    screenState.SaveableStateProvider(tab) {
+                        when (tab) {
+                            0 -> GalleryHomeScreen(
+                                state = uiState,
+                                totalSpeedFlow = vm.totalUploadSpeed,
+                                getCachedThumbnail = vm::getCachedThumbnail,
+                                pagedItems = pagedItems,
+                                queueByMediaId = queueByMediaId,
+                                loadThumbnail = vm::loadThumbnail,
+                                onRequestPermissions = {
+                                    permissionLauncher.launch(vm.mediaSource.requiredPermissions())
+                                },
+                                onLoadSampleGallery = vm::loadSampleGallery,
+                                onRefreshGallery = vm::refreshGallery,
+                                onOpenCloudSheet = { showCloudSheet = true },
+                                onOpenQueueTab = { tab = 1 },
+                                onOpenSettings = { tab = 2 },
+                                onSelectFilter = vm::selectFilter,
+                                onTileClick = { tile ->
+                                    if (uiState.isSelectionMode) {
+                                        vm.toggleSelection(tile.item.mediaId)
+                                    } else {
+                                        vm.openViewer(tile.item.mediaId)
                                     }
-                            },
-                            onSubmitLink = vm::startPairing,
-                            onCancelPairing = vm::cancelPairing,
-                            onDismissPairingError = vm::dismissPairingError,
-                            onCheckConnection = vm::checkConnection,
-                            onUnpair = vm::unpair,
-                        )
+                                },
+                                onTileLongPress = { tile -> vm.toggleSelection(tile.item.mediaId) },
+                                onSelectAllVisible = {
+                                    val presented = pagedItems?.itemSnapshotList?.items.orEmpty()
+                                    vm.selectAllVisible(presented.filterIsInstance<GalleryGridEntry.MediaItem>().map { it.item })
+                                },
+                                onClearSelection = vm::clearSelection,
+                                onBackUpSelected = vm::backUpSelected,
+                                onDeleteSelected = {
+                                    if (Build.VERSION.SDK_INT >= 30) {
+                                        vm.deleteSelected()
+                                    } else {
+                                        val selected = vm.resolveItems(uiState.selectedMediaIds)
+                                        if (selected.isNotEmpty()) pendingLegacyDeleteItems = selected
+                                    }
+                                },
+                                onBackUpAll = vm::backUpAllPending,
+                                onBackUpSection = vm::backUpSection,
+                                onBackUpDay = vm::backUpDay,
+                                onPauseAll = vm::pauseAll,
+                                onResumeAll = vm::resumeAll,
+                                onRetryFailed = vm::retryAllFailed,
+                            )
+                            1 -> {
+                                val queue by vm.queue.collectAsStateWithLifecycle()
+                                val history by vm.history.collectAsStateWithLifecycle()
+                                val computers by vm.computers.collectAsStateWithLifecycle()
+                                UploadHistoryScreen(
+                                    destination = uiState.pairedPc?.takeIf { computers.size > 1 }?.let { "${it.pcName} · ${it.host}" },
+                                    queue = queue,
+                                    history = history,
+                                    observeItemSpeed = vm::observeItemSpeed,
+                                    onVerify = vm::verifyHistory,
+                                    onBackUpAll = vm::backUpAllPending,
+                                    onPauseAll = vm::pauseAll,
+                                    onResumeAll = vm::resumeAll,
+                                    onRetryFailed = vm::retryAllFailed,
+                                    onCancelAll = vm::cancelAll,
+                                    onPauseItem = vm::pauseItem,
+                                    onResumeItem = vm::resumeItem,
+                                    onCancelItem = vm::cancelItem,
+                                )
+                            }
+                            else -> {
+                                val computers by vm.computers.collectAsStateWithLifecycle()
+                                CloudSettingsScreen(
+                                    settings = uiState.settings,
+                                    onToggleAutoBackup = vm::setAutoBackup,
+                                    onToggleWifiOnly = vm::setWifiOnly,
+                                    onToggleChargingOnly = vm::setChargingOnly,
+                                    onSelectScope = vm::setBackupScope,
+                                    onMediaTypes = vm::setMediaTypes,
+                                    onUploadMode = vm::setUploadMode,
+                                    computers = computers,
+                                    onSelectPc = vm::selectPc,
+                                    paired = uiState.pairedPc,
+                                    pairing = uiState.pairing,
+                                    connection = uiState.connection,
+                                    onScanQr = {
+                                        val options = GmsBarcodeScannerOptions.Builder()
+                                            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+                                            .build()
+                                        GmsBarcodeScanning.getClient(context, options).startScan()
+                                            .addOnSuccessListener { vm.startPairing(it.rawValue) }
+                                            .addOnFailureListener {
+                                                vm.reportPairingError("The scanner isn't available. Use \"Enter pairing link instead\".")
+                                            }
+                                    },
+                                    onSubmitLink = vm::startPairing,
+                                    onCancelPairing = vm::cancelPairing,
+                                    onDismissPairingError = vm::dismissPairingError,
+                                    onCheckConnection = vm::checkConnection,
+                                    onUnpair = vm::unpair,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -277,11 +354,16 @@ fun BackupApp(vm: MainViewModel) {
 
     // Full-screen photo/video lightbox viewer
     val viewerId = uiState.viewerMediaId
-    if (viewerId != null) {
-        val viewerList = if (uiState.filteredTiles.any { it.item.mediaId == viewerId }) {
-            uiState.filteredTiles
-        } else {
-            uiState.allTiles
+    if (viewerId != null && tab == 0) {
+        val viewerList = when {
+            uiState.filteredTiles.any { it.item.mediaId == viewerId } -> uiState.filteredTiles
+            uiState.allTiles.any { it.item.mediaId == viewerId } -> uiState.allTiles
+            else -> pagedItems?.itemSnapshotList?.items.orEmpty()
+                .filterIsInstance<GalleryGridEntry.MediaItem>()
+                .map { entry ->
+                    val row = queueByMediaId[entry.item.mediaId]?.takeIf { it.sourceVersion == entry.item.sourceVersion }
+                    GalleryStateMapper.mapTile(entry.item, row)
+                }
         }
         PhotoViewerOverlay(
             tiles = viewerList,
@@ -294,6 +376,36 @@ fun BackupApp(vm: MainViewModel) {
             onPauseItem = vm::pauseItem,
             onResumeItem = vm::resumeItem,
             onCancelItem = vm::cancelItem,
+            onDeleteSingle = { item -> triggerDelete(listOf(item)) },
+        )
+    }
+
+    pendingLegacyDeleteItems?.let { itemsToDelete ->
+        val count = itemsToDelete.size
+        PairingDialog(
+            onDismissRequest = { pendingLegacyDeleteItems = null },
+            title = "Delete from this phone?",
+            text = {
+                Text(
+                    "Remove $count ${if (count == 1) "item" else "items"} from your phone? " +
+                        "Backed-up copies on your PC will not be deleted.",
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingLegacyDeleteItems = null
+                        vm.deleteItems(itemsToDelete)
+                    },
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingLegacyDeleteItems = null }) {
+                    Text("Cancel")
+                }
+            },
         )
     }
 
@@ -347,7 +459,7 @@ fun BackupApp(vm: MainViewModel) {
 }
 
 @Composable
-private fun ScreenHeading(title: String, short: String) {
+private fun ScreenHeading(title: String, short: String = title) {
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
         val compact = maxWidth < 220.dp * LocalDensity.current.fontScale || maxHeight < 380.dp
         Text(
@@ -364,44 +476,58 @@ private fun UploadHistoryScreen(
     destination: String?,
     queue: List<QueueItemEntity>,
     history: List<HistoryEntity>,
-    itemSpeeds: Map<Long, Long>,
+    observeItemSpeed: (Long) -> Flow<Long>,
     onVerify: (HistoryEntity) -> Unit,
-    summary: CloudSummary,
     onBackUpAll: () -> Unit,
     onPauseAll: () -> Unit,
     onResumeAll: () -> Unit,
     onRetryFailed: () -> Unit,
+    onCancelAll: () -> Unit,
     onPauseItem: (Long) -> Unit,
     onResumeItem: (Long) -> Unit,
     onCancelItem: (Long) -> Unit,
 ) {
     val activeOrPending = remember(queue) {
-        queue.filter { row ->
-            val p = runCatching { Phase.valueOf(row.phase) }.getOrNull()
-            p != null && !p.isBackedUp && p != Phase.CANCELLED
+        GalleryStateMapper.sortActiveQueue(queue)
+    }
+    val hasPausable = remember(activeOrPending) {
+        activeOrPending.any {
+            it.phase == Phase.QUEUED.name || it.phase == Phase.UPLOADING.name || it.phase == Phase.WAITING_FOR_PC.name
         }
+    }
+    val hasResumable = remember(activeOrPending) {
+        activeOrPending.any {
+            it.phase == Phase.PAUSED.name || it.phase == Phase.WAITING_FOR_PC.name
+        }
+    }
+    val hasFailed = remember(activeOrPending) {
+        activeOrPending.any { it.phase == Phase.FAILED.name }
     }
 
     Column(Modifier.fillMaxSize()) {
-        ScreenHeading("Upload History", "History")
+        ScreenHeading("Backups")
         if (destination != null) Text(destination, modifier = Modifier.padding(horizontal = 16.dp),
             style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
         val actions: @Composable () -> Unit = {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (summary.activeCount > 0 || summary.remainingCount > 0) {
-                    if (summary.pausedCount > 0 && summary.activeCount == 0) {
-                        TextButton(onClick = onResumeAll, modifier = Modifier.heightIn(min = 48.dp)) {
-                            Text("Resume all")
-                        }
-                    } else if (summary.activeCount > 0) {
-                        TextButton(onClick = onPauseAll, modifier = Modifier.heightIn(min = 48.dp)) {
-                            Text("Pause all")
-                        }
+                if (hasPausable) {
+                    TextButton(onClick = onPauseAll, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Pause all")
                     }
                 }
-                if (summary.failedCount > 0) {
+                if (hasResumable) {
+                    TextButton(onClick = onResumeAll, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Resume all")
+                    }
+                }
+                if (hasFailed) {
                     TextButton(onClick = onRetryFailed, modifier = Modifier.heightIn(min = 48.dp)) {
                         Text("Retry failed")
+                    }
+                }
+                if (activeOrPending.isNotEmpty()) {
+                    TextButton(onClick = onCancelAll, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Cancel all")
                     }
                 }
             }
@@ -456,9 +582,13 @@ private fun UploadHistoryScreen(
                         )
                     }
                     items(activeOrPending, key = { it.id }) { item ->
+                        val speed = if (item.phase == Phase.UPLOADING.name) {
+                            remember(item.id, observeItemSpeed) { observeItemSpeed(item.id) }
+                                .collectAsStateWithLifecycle(initialValue = 0L).value
+                        } else 0L
                         QueueItemCard(
                             item = item,
-                            speedBytesPerSec = itemSpeeds[item.id] ?: 0L,
+                            speedBytesPerSec = speed,
                             onPause = { onPauseItem(item.id) },
                             onResume = { onResumeItem(item.id) },
                             onCancel = { onCancelItem(item.id) },
@@ -700,6 +830,18 @@ private fun CloudSettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            PairedPcCard(
+                paired = paired,
+                pairing = pairing,
+                connection = connection,
+                onScanQr = onScanQr,
+                onSubmitLink = onSubmitLink,
+                onCancelPairing = onCancelPairing,
+                onDismissError = onDismissPairingError,
+                onCheckConnection = onCheckConnection,
+                onUnpair = onUnpair,
+            )
+
             Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (computers.size > 1) {
@@ -798,19 +940,6 @@ private fun CloudSettingsScreen(
                     )
                 }
             }
-
-            PairedPcCard(
-                paired = paired,
-                pairing = pairing,
-                connection = connection,
-                onScanQr = onScanQr,
-                onSubmitLink = onSubmitLink,
-                onCancelPairing = onCancelPairing,
-                onDismissError = onDismissPairingError,
-                onCheckConnection = onCheckConnection,
-                onUnpair = onUnpair,
-            )
-
         }
         }
     }

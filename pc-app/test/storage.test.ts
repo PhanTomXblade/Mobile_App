@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import {
-  appendFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
-  realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
+  appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  realpathSync, renameSync, rmSync, unlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
@@ -252,6 +253,7 @@ for (const point of ["before-intent", "prepared", "published", "recorded", "clea
     const reopened = env.open();
     const receipt = reopened.commit(alice, id, "operation", body);
     assert.equal(reopened.status(alice, id).state, "COMMITTED");
+    assert.deepEqual(reopened.operation(alice, "operation", reopened.destinationId), receipt);
     assert.deepEqual(reopened.receipts(alice).receipts, [receipt]);
     assert.equal(reopened.digest(alice, id, body.sealed_version)?.sha256, body.source_sha256);
     assert.equal(env.passes(), 1);
@@ -263,3 +265,147 @@ for (const point of ["before-intent", "prepared", "published", "recorded", "clea
     assert.deepEqual(readdirSync(path.dirname(stage(env.root, reopened, id))), []);
   });
 }
+
+test("patchAsync writes and seals cleanly, and safeName sanitizes superscript COM and post-slice trailing dots", ntfs, async t => {
+  const env = fixture(t);
+  const store = env.open();
+  const { upload_id: id1 } = store.create(alice, "async-op-1", "COM¹.jpg", bytes.length);
+  const s1 = await store.patchAsync(alice, id1, 0, bytes.subarray(0, 6));
+  assert.equal(s1.state, "RECEIVING");
+  assert.equal(s1.durable_offset, 6);
+  const s2 = await store.patchAsync(alice, id1, 6, bytes.subarray(6));
+  assert.ok(s2.sealed_version);
+  for (let i = 0; i < 250 && !store.digest(alice, id1, s2.sealed_version); i++) await delay(20);
+  const digest = store.digest(alice, id1, s2.sealed_version);
+  assert.ok(digest);
+  const r1 = store.commit(alice, id1, "async-op-1", {
+    destination_id: store.destinationId,
+    sealed_version: s2.sealed_version,
+    byte_length: bytes.length,
+    source_sha256: digest.sha256,
+  });
+  assert.equal(path.basename(r1.relative_path), "Media.jpg");
+
+  const otherBytes = Buffer.from("other sample photo bytes");
+  const longWithDotAtBoundary = "a".repeat(115) + " . .jpg";
+  const { upload_id: id2 } = store.create(alice, "async-op-2", longWithDotAtBoundary, otherBytes.length);
+  const s3 = await store.patchAsync(alice, id2, 0, otherBytes);
+  assert.ok(s3.sealed_version);
+  for (let i = 0; i < 250 && !store.digest(alice, id2, s3.sealed_version); i++) await delay(20);
+  const d2 = store.digest(alice, id2, s3.sealed_version)!;
+  const r2 = store.commit(alice, id2, "async-op-2", {
+    destination_id: store.destinationId,
+    sealed_version: s3.sealed_version,
+    byte_length: otherBytes.length,
+    source_sha256: d2.sha256,
+  });
+  const stem = path.basename(r2.relative_path, ".jpg");
+  assert.equal(stem.endsWith(" ") || stem.endsWith("."), false);
+});
+
+test("startup isolates a corrupted COMMITTING intent without blocking valid intents", ntfs, async t => {
+  const env = fixture(t);
+  const store = env.open();
+  const a = await ready(store, "op-bad", Buffer.from("bad-intent-bytes"), "bad.jpg");
+  const b = await ready(store, "op-good", Buffer.from("good-intent-bytes"), "good.jpg");
+  const badStage = stage(env.root, store, a.id);
+  store.close();
+
+  const childScript = `
+    import { Storage } from ${JSON.stringify(new URL("../src/storage.js", import.meta.url))};
+    const [root, db, id, op, json] = process.argv.slice(1);
+    const store = new Storage(root, db, {
+      checkpoint: step => { if (step === "prepared") process.exit(83); }
+    });
+    store.commit("phone-a", id, op, JSON.parse(json));
+  `;
+  const res = spawnSync(process.execPath,
+    ["--input-type=module", "-e", childScript, env.root, env.db, b.id, "op-good", JSON.stringify(b.body)],
+    { windowsHide: true, encoding: "utf8", timeout: 30_000 });
+  assert.equal(res.status, 83, res.stderr);
+
+  // Stage a second corrupted COMMITTING intent (missing .part file) alongside valid b.id.
+  const rawDb = new DatabaseSync(env.db);
+  rawDb.prepare("UPDATE uploads SET state='COMMITTING', final_name='photo/bad.jpg' WHERE upload_id=?").run(a.id);
+  rawDb.close();
+  unlinkSync(badStage);
+
+  const reopened = env.open();
+  assert.equal(reopened.status(alice, a.id).state, "FAILED");
+  assert.throws(() => reopened.operation(alice, "op-bad", reopened.destinationId), code(409));
+  assert.equal(reopened.status(alice, b.id).state, "COMMITTED");
+  assert.equal(reopened.receipts(alice).receipts.length, 1);
+});
+
+test("hash worker applies exponential backoff and marks FAILED after 3 failures", ntfs, async t => {
+  const parent = realpathSync.native(tmpdir());
+  const dir = mkdtempSync(path.join(parent, "storage-test-"));
+  const root = path.join(dir, "photos");
+  const db = path.join(dir, "state.db");
+  mkdirSync(root);
+  let now = 1_000_000;
+  let attempts = 0;
+  const store = new Storage(root, db, {
+    now: () => now,
+    maxHashWorkers: 1,
+    hashRetryBaseMs: 100,
+    hashWorkerFactory: async () => {
+      attempts++;
+      throw new StorageError(503, "Simulated hash failure");
+    },
+  });
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, maxRetries: 5 });
+  });
+
+  const { upload_id: id } = store.create(alice, "hash-fail-op", "photo.jpg", bytes.length);
+  const { sealed_version: seal } = store.patch(alice, id, 0, bytes);
+  assert.ok(seal);
+
+  // Failure 1 -> SEALED with 100ms backoff
+  assert.equal(store.digest(alice, id, seal), null);
+  await delay(20);
+  assert.equal(attempts, 1);
+  assert.equal(store.status(alice, id).state, "SEALED");
+
+  // Rapid poll before backoff elapses must not invoke worker
+  assert.equal(store.digest(alice, id, seal), null);
+  await delay(20);
+  assert.equal(attempts, 1);
+
+  // Advance past 100ms -> Failure 2 -> SEALED with 200ms backoff
+  now += 150;
+  assert.equal(store.digest(alice, id, seal), null);
+  await delay(20);
+  assert.equal(attempts, 2);
+
+  // Advance past 200ms -> Failure 3 -> permanent FAILED
+  now += 250;
+  assert.equal(store.digest(alice, id, seal), null);
+  await delay(20);
+  assert.equal(attempts, 3);
+  assert.equal(store.status(alice, id).state, "FAILED");
+});
+
+test("cleanup removes expired and orphaned .part files while preserving active transfers", ntfs, t => {
+  const env = fixture(t);
+  const store = env.open();
+  const { upload_id: expiredId } = store.create(alice, "old-op", "old.jpg", 64);
+  env.advance();
+
+  const { upload_id: activeId } = store.create(alice, "active-op", "active.jpg", 64);
+  store.patch(alice, activeId, 0, Buffer.from("partial"));
+
+  const orphanId = "00000000-0000-4000-8000-000000000123";
+  const orphanFile = stage(env.root, store, orphanId);
+  writeFileSync(orphanFile, "orphan");
+  const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  utimesSync(orphanFile, twoHoursAgo, twoHoursAgo);
+
+  const removed = store.cleanup();
+  assert.equal(removed, 2);
+  assert.equal(existsSync(stage(env.root, store, activeId)), true);
+  assert.equal(existsSync(stage(env.root, store, expiredId)), false);
+  assert.equal(existsSync(orphanFile), false);
+});

@@ -347,10 +347,19 @@ paths:
         default: { $ref: '#/components/responses/Error' }
   /operations/{id}:
     get:
-      parameters: [{ $ref: '#/components/parameters/ObjectId' }]
+      summary: Recover a publication result by its original commit key
+      parameters:
+        - $ref: '#/components/parameters/ObjectId'
+        - name: destination_id
+          in: query
+          description: Scope the lookup to this paired destination and request the extended result codes.
+          schema: { type: string, format: uuid }
       responses:
         '200': { $ref: '#/components/responses/Receipt' }
-        '202': { description: Publication pending }
+        '202': { description: Publication pending. Without destination_id this also covers an upload that has yet to authorize publication. }
+        '204': { description: The upload exists but has no durable publication intent. Requires destination_id. }
+        '409': { description: Publication or saved file needs attention. Retain the operation key. }
+        '422': { description: The upload is terminal and ended before publication. A new operation can be started. Requires destination_id. }
         default: { $ref: '#/components/responses/Error' }
   /receipts/{id}/verify:
     post:

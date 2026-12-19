@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import https from "node:https";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
@@ -180,10 +180,11 @@ test("runtime requires folder first, then pairs, pauses, isolates devices and ha
   });
   assert.equal(bobRead.status, 404);
 
+  const bobOperation = randomUUID();
   const second = await sendHttps(port, "POST", "/uploads", {
     Authorization: `Bearer ${bob.device_token}`,
     "Tus-Resumable": "1.0.0",
-    "Idempotency-Key": randomUUID(),
+    "Idempotency-Key": bobOperation,
     "Upload-Length": payload.length + 1,
     "Upload-Metadata": meta,
   });
@@ -206,6 +207,11 @@ test("runtime requires folder first, then pairs, pauses, isolates devices and ha
     Authorization: `Bearer ${bob.device_token}`, "Tus-Resumable": "1.0.0",
   });
   assert.equal(removed.status, 204);
+  const bobAuth = { Authorization: `Bearer ${bob.device_token}` };
+  const ended = await sendHttps(port, "GET", `/operations/${bobOperation}?destination_id=${alice.destination_id}`, bobAuth);
+  assert.equal(ended.status, 422);
+  assert.equal((await sendHttps(port, "GET", `/operations/${bobOperation}`, bobAuth)).status, 410);
+  assert.equal(runtime.getState().committedCount, 0);
   assert.ok(runtime.getState().transferBytesPerSec > 0);
 
   const statusRes = await sendHttps(port, "GET", uploadPath, {
@@ -232,6 +238,15 @@ test("runtime requires folder first, then pairs, pauses, isolates devices and ha
   }
   assert.equal(digestReady, true);
 
+  const operationUrl = `/operations/${opId}?destination_id=${alice.destination_id}`;
+  const aliceAuth = { Authorization: `Bearer ${alice.device_token}` };
+  assert.equal((await sendHttps(port, "GET", operationUrl, aliceAuth)).status, 204);
+  assert.equal((await sendHttps(port, "GET", `/operations/${opId}`, aliceAuth)).status, 202);
+  assert.equal((await sendHttps(port, "GET", operationUrl, {
+    Authorization: `Bearer ${bob.device_token}`,
+  })).status, 404);
+  assert.equal((await sendHttps(port, "GET", `/operations/${opId}?destination_id=${randomUUID()}`, aliceAuth)).status, 403);
+
   const commitBody = JSON.stringify({
     destination_id: alice.destination_id,
     sealed_version,
@@ -246,9 +261,13 @@ test("runtime requires folder first, then pairs, pauses, isolates devices and ha
   }, commitBody);
   assert.equal(commitRes.status, 201);
   const receipt = JSON.parse(commitRes.body) as { receipt_id: string; relative_path: string };
+  const recovered = await sendHttps(port, "GET", operationUrl, aliceAuth);
+  assert.equal(recovered.status, 200);
+  assert.deepEqual(JSON.parse(recovered.body), receipt);
   assert.equal(receipt.relative_path, "Camera/vacation.jpg");
   const publishedPath = path.join(mediaDir, receipt.relative_path);
   assert.equal(existsSync(publishedPath), true);
+  assert.equal(readdirSync(mediaDir, { withFileTypes: true, recursive: true }).filter(entry => entry.isFile()).length, 1);
   assert.equal(runtime.getState().committedCount, 1);
 
   assert.deepEqual(runtime.getState().devices.map(d => [d.saved, d.pending]), [[1, 0], [0, 0]]);
@@ -394,4 +413,100 @@ test("adding another phone with a different selected folder routes backups separ
   });
   assert.equal(p1Conn.status, 200);
   assert.equal((JSON.parse(p1Conn.body) as { destination_id: string }).destination_id, d1.destination_id);
+});
+
+test("wrong exchange_secret invalidates pending pairing against brute-force retries", ntfs, async t => {
+  const { dataDir, mediaDir, track } = setupTemp(t);
+  const runtime = track(new ConnectorRuntime({
+    dataDir,
+    enableMdns: false,
+    preferredPort: 0,
+    keyStore: testKeyStore,
+  }));
+  await runtime.start();
+  const ready = await runtime.setDestination(mediaDir);
+  const port = ready.port!;
+  const stateWithInvite = await runtime.createInvite();
+  const nonce = new URL(stateWithInvite.invite!.link).searchParams.get("n")!;
+  const reqPayload = JSON.stringify({ nonce, device_name: "Pixel", client_version: "0.2.0" });
+  const reqRes = await sendHttps(port, "POST", "/pairing/requests", {
+    "Content-Type": "application/json",
+    "Content-Length": Buffer.byteLength(reqPayload),
+  }, reqPayload);
+  assert.equal(reqRes.status, 201);
+  const { request_id, exchange_secret } = JSON.parse(reqRes.body) as { request_id: string; exchange_secret: string };
+  runtime.resolveApproval(true);
+
+  const wrongPayload = JSON.stringify({ exchange_secret: "wrong_" + exchange_secret.slice(6) });
+  const wrongRes = await sendHttps(port, "POST", `/pairing/requests/${request_id}/exchange`, {
+    "Content-Type": "application/json",
+    "Content-Length": Buffer.byteLength(wrongPayload),
+  }, wrongPayload);
+  assert.equal(wrongRes.status, 403);
+
+  const retryPayload = JSON.stringify({ exchange_secret });
+  const retryRes = await sendHttps(port, "POST", `/pairing/requests/${request_id}/exchange`, {
+    "Content-Type": "application/json",
+    "Content-Length": Buffer.byteLength(retryPayload),
+  }, retryPayload);
+  assert.equal(retryRes.status, 410);
+});
+
+test("Upload-Checksum mismatch rejects corrupted chunk with 460 without advancing offset", ntfs, async t => {
+  const { dataDir, mediaDir, track } = setupTemp(t);
+  const runtime = track(new ConnectorRuntime({
+    dataDir,
+    enableMdns: false,
+    preferredPort: 0,
+    keyStore: testKeyStore,
+  }));
+  await runtime.start();
+  const ready = await runtime.setDestination(mediaDir);
+  const port = ready.port!;
+  const paired = await pairPhone(runtime, port, "Checksum Phone", true);
+  assert.equal(paired.exRes.status, 200);
+  const { device_token, destination_id } = JSON.parse(paired.exRes.body) as {
+    device_token: string;
+    destination_id: string;
+  };
+  const payload = Buffer.from("chunk-integrity-payload");
+  const createRes = await sendHttps(port, "POST", "/uploads", {
+    Authorization: `Bearer ${device_token}`,
+    "Tus-Resumable": "1.0.0",
+    "Idempotency-Key": randomUUID(),
+    "Upload-Length": payload.length,
+    "Upload-Metadata": `filename ${Buffer.from("check.jpg").toString("base64")},destination_id ${Buffer.from(destination_id).toString("base64")}`,
+  });
+  assert.equal(createRes.status, 201);
+  const uploadId = String(createRes.headers.location).split("/").pop()!;
+
+  const badDigest = createHash("sha256").update("wrong").digest("base64");
+  const badPatch = await sendHttps(port, "PATCH", `/uploads/${uploadId}`, {
+    Authorization: `Bearer ${device_token}`,
+    "Tus-Resumable": "1.0.0",
+    "Content-Type": "application/offset+octet-stream",
+    "Content-Length": payload.length,
+    "Upload-Offset": 0,
+    "Upload-Checksum": `sha256 ${badDigest}`,
+  }, payload);
+  assert.equal(badPatch.status, 460);
+
+  const headRes = await sendHttps(port, "HEAD", `/uploads/${uploadId}`, {
+    Authorization: `Bearer ${device_token}`,
+    "Tus-Resumable": "1.0.0",
+  });
+  assert.equal(headRes.status, 200);
+  assert.equal(headRes.headers["upload-offset"], "0");
+
+  const goodDigest = createHash("sha256").update(payload).digest("base64");
+  const goodPatch = await sendHttps(port, "PATCH", `/uploads/${uploadId}`, {
+    Authorization: `Bearer ${device_token}`,
+    "Tus-Resumable": "1.0.0",
+    "Content-Type": "application/offset+octet-stream",
+    "Content-Length": payload.length,
+    "Upload-Offset": 0,
+    "Upload-Checksum": `sha256 ${goodDigest}`,
+  }, payload);
+  assert.equal(goodPatch.status, 204);
+  assert.equal(goodPatch.headers["upload-offset"], String(payload.length));
 });

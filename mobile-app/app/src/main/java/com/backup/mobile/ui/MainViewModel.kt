@@ -1,6 +1,8 @@
 package com.backup.mobile.ui
 
 import android.app.Application
+import android.content.IntentSender
+import android.net.Uri
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -19,8 +21,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.backup.mobile.data.GalleryAccessLevel
 import com.backup.mobile.data.GalleryItem
+import com.backup.mobile.data.GalleryStats
 import com.backup.mobile.data.MediaStoreGallerySource
+import com.backup.mobile.data.MediaStorePagingSource
+import com.backup.mobile.data.SavedMediaVersions
 import com.backup.mobile.data.QueueItemEntity
+import java.time.LocalDate
+import java.time.ZoneId
+import java.util.concurrent.ConcurrentHashMap
 import com.backup.mobile.domain.Phase
 import com.backup.mobile.pairing.PairingException
 import com.backup.mobile.pairing.PairingClient
@@ -30,13 +38,27 @@ import com.backup.mobile.pairing.QrParse
 import com.backup.mobile.pairing.Reachability
 import com.backup.mobile.pairing.TokenVault
 import com.backup.mobile.data.PairedPcEntity
+import androidx.paging.Pager
+import androidx.paging.PagingConfig
+import androidx.paging.PagingData
+import androidx.paging.cachedIn
+import androidx.paging.insertSeparators
+import androidx.paging.map
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -76,6 +98,7 @@ data class GalleryUiState(
     val filteredTiles: List<GalleryTileState> = emptyList(),
     val sections: List<GalleryDateSection> = emptyList(),
     val filters: List<GalleryFilter> = listOf(GalleryFilter.All),
+    val filterCounts: Map<GalleryFilter, Int> = emptyMap(),
     val selectedFilter: GalleryFilter = GalleryFilter.All,
     val selectedMediaIds: Set<String> = emptySet(),
     val cloudSummary: CloudSummary = GalleryStateMapper.summarizeCloud(
@@ -128,16 +151,43 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     data class ManualRequest(val items: List<GalleryItem>, val pcs: List<PairedPcEntity>, val selected: String)
+    data class DeleteConsentRequest(
+        val intentSender: IntentSender,
+        val uris: List<Uri>,
+        val retryAfterConsent: Boolean,
+        val mediaIds: Set<String>,
+    )
+
     val manualRequest = MutableStateFlow<ManualRequest?>(null)
+    private val _pendingDeleteConsent = MutableStateFlow<DeleteConsentRequest?>(null)
+    val pendingDeleteConsent: StateFlow<DeleteConsentRequest?> = _pendingDeleteConsent.asStateFlow()
     val mediaSource = MediaStoreGallerySource(app)
 
     val queue = repo.queue.combine(pairedPc) { rows, pc -> rows.filter { it.targetId == pc?.targetId } }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val history = repo.history.combine(pairedPc) { rows, pc -> rows.filter { it.targetId == pc?.targetId } }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val liveSpeeds: StateFlow<TransferSpeedSnapshot> = TransferSpeedTracker.snapshot
+    val totalUploadSpeed: Flow<Long> = liveSpeeds
+        .map { it.totalBytesPerSec }
+        .distinctUntilChanged()
+
+    fun observeItemSpeed(queueRowId: Long): Flow<Long> = liveSpeeds
+        .map { it.byItemBytesPerSec[queueRowId] ?: 0L }
+        .distinctUntilChanged()
+
+    fun getCachedThumbnail(mediaId: String): ImageBitmap? = mediaSource.getCachedThumbnail(mediaId)
+
+    val queueByMediaId: StateFlow<Map<String, QueueItemEntity>> = queue
+        .map { rows -> rows.associateBy { it.mediaId } }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
     private val _accessLevel = MutableStateFlow(mediaSource.checkAccessLevel())
     private val _isLoadingGallery = MutableStateFlow(true)
     private val _usingSampleGallery = MutableStateFlow(false)
+    private val _galleryGeneration = MutableStateFlow(0)
+    private val _galleryStats = MutableStateFlow<GalleryStats?>(null)
     private val _galleryItems = MutableStateFlow<List<GalleryItem>>(emptyList())
+    private val rememberedItems = ConcurrentHashMap<String, GalleryItem>()
     private val _selectedFilter = MutableStateFlow<GalleryFilter>(GalleryFilter.All)
     private val _selectedMediaIds = MutableStateFlow<Set<String>>(emptySet())
     private val _viewerMediaId = MutableStateFlow<String?>(null)
@@ -146,11 +196,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private var refreshJob: Job? = null
 
+    private val savedVersions: Flow<SavedMediaVersions> = queue.map { rows ->
+        rows.filter { it.phase == Phase.SAVED.name || it.phase == Phase.ALREADY_BACKED_UP.name }
+            .groupBy({ it.mediaId }, { it.sourceVersion })
+            .mapValues { (_, versions) -> versions.toSet() }
+    }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    private data class GalleryPageRequest(
+        val access: GalleryAccessLevel,
+        val samples: Boolean,
+        val filter: GalleryFilter,
+        val generation: Int,
+        val savedVersions: SavedMediaVersions,
+    )
+
     private data class GalleryMeta(
         val accessLevel: GalleryAccessLevel,
         val isLoading: Boolean,
         val usingSamples: Boolean,
         val items: List<GalleryItem>,
+        val stats: GalleryStats?,
         val filter: GalleryFilter,
     )
 
@@ -166,9 +231,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _isLoadingGallery,
         _usingSampleGallery,
         _galleryItems,
+        _galleryStats,
         _selectedFilter,
-    ) { access, loading, samples, items, filter ->
-        GalleryMeta(access, loading, samples, items, filter)
+    ) { arr ->
+        GalleryMeta(
+            accessLevel = arr[0] as GalleryAccessLevel,
+            isLoading = arr[1] as Boolean,
+            usingSamples = arr[2] as Boolean,
+            items = @Suppress("UNCHECKED_CAST") (arr[3] as List<GalleryItem>),
+            stats = arr[4] as GalleryStats?,
+            filter = arr[5] as GalleryFilter,
+        )
     }
 
     private val uiMetaFlow = combine(
@@ -184,17 +257,67 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val pc: PairedPcEntity?,
         val pairing: PairingUiState,
         val connection: ConnectionStatus,
-        val speed: TransferSpeedSnapshot,
     )
 
     private val pairingMetaFlow = combine(
         pairedPc,
         _pairingState,
         connections,
-        TransferSpeedTracker.snapshot,
-    ) { pc, pairing, conn, speed ->
-        PairingSnapshot(pc, pairing, conn[pc?.targetId] ?: ConnectionStatus.UNKNOWN, speed)
+    ) { pc, pairing, conn ->
+        PairingSnapshot(pc, pairing, conn[pc?.targetId] ?: ConnectionStatus.UNKNOWN)
     }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val pagedGallery: Flow<PagingData<GalleryGridEntry>> = combine(
+        _accessLevel,
+        _usingSampleGallery,
+        _selectedFilter,
+        _galleryGeneration,
+        savedVersions,
+    ) { access, samples, filter, generation, versions ->
+        val statusFilter = filter == GalleryFilter.BackedUp || filter == GalleryFilter.NotBackedUp
+        GalleryPageRequest(access, samples, filter, generation, if (statusFilter) versions else emptyMap())
+    }.distinctUntilChanged().flatMapLatest { (access, samples, filter, _, versions) ->
+        if (samples || access == GalleryAccessLevel.NOT_GRANTED) {
+            flowOf(PagingData.empty())
+        } else {
+            val videosOnly = filter == GalleryFilter.Videos
+            val bucket = (filter as? GalleryFilter.Album)?.bucketName
+            val backedUp = when (filter) {
+                GalleryFilter.BackedUp -> true
+                GalleryFilter.NotBackedUp -> false
+                else -> null
+            }
+            Pager(
+                config = PagingConfig(
+                    pageSize = 60,
+                    prefetchDistance = 20,
+                    initialLoadSize = 120,
+                    enablePlaceholders = false,
+                ),
+                pagingSourceFactory = {
+                    MediaStorePagingSource(mediaSource, videosOnly, bucket, versions, backedUp)
+                },
+            ).flow.map { pagingData ->
+                val now = System.currentTimeMillis()
+                pagingData
+                    .map { item ->
+                        rememberedItems[item.mediaId] = item
+                        GalleryGridEntry.MediaItem(item)
+                    }
+                    .insertSeparators { before, after ->
+                        if (after == null) return@insertSeparators null
+                        val (afterKey, afterTitle) = GalleryStateMapper.dateHeaderFor(after.item.dateTakenMillis, now)
+                        if (before == null) {
+                            GalleryGridEntry.DateHeader(afterKey, afterTitle)
+                        } else {
+                            val (beforeKey, _) = GalleryStateMapper.dateHeaderFor(before.item.dateTakenMillis, now)
+                            if (beforeKey != afterKey) GalleryGridEntry.DateHeader(afterKey, afterTitle) else null
+                        }
+                    }
+            }
+        }
+    }.cachedIn(viewModelScope)
 
     val uiState: StateFlow<GalleryUiState> = combine(
         galleryMetaFlow,
@@ -203,16 +326,39 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         history,
         pairingMetaFlow,
     ) { g, u, queueRows, historyRows, pairingMeta ->
-        val (paired, pairing, connection, speed) = pairingMeta
+        val (paired, pairing, connection) = pairingMeta
         val settings = u.settings.copy(
             destinationLabel = paired?.pcName ?: u.settings.destinationLabel,
             autoBackupEnabled = paired != null && (u.settings.autoChoices[paired.targetId] ?: work.autoEnabled(paired.targetId)),
         )
         val target = paired?.targetId
         val scopedQueue = queueRows.filter { it.targetId == target }
-        val allTiles = GalleryStateMapper.mapTiles(g.items, scopedQueue, speed.byItemBytesPerSec)
-        val filters = GalleryStateMapper.buildFilters(allTiles)
-        val effectiveFilter = if (g.filter in filters) g.filter else GalleryFilter.All
+        val useStatsSummary = !g.usingSamples && g.accessLevel != GalleryAccessLevel.NOT_GRANTED
+        val stats = g.stats
+        val allTiles = GalleryStateMapper.mapTiles(g.items, scopedQueue, emptyMap())
+        val filters = if (useStatsSummary) {
+            buildList {
+                add(GalleryFilter.All)
+                add(GalleryFilter.NotBackedUp)
+                add(GalleryFilter.BackedUp)
+                if ((stats?.videoCount ?: 0) > 0) add(GalleryFilter.Videos)
+                stats?.topAlbums?.forEach { (album, _) -> add(GalleryFilter.Album(album)) }
+            }
+        } else {
+            GalleryStateMapper.buildFilters(allTiles)
+        }
+        val filterCounts = when {
+            !useStatsSummary -> GalleryStateMapper.countFilters(allTiles, filters)
+            stats == null -> emptyMap()
+            else -> buildMap {
+                put(GalleryFilter.All, stats.totalCount)
+                put(GalleryFilter.BackedUp, stats.backedUpCount)
+                put(GalleryFilter.NotBackedUp, stats.totalCount - stats.backedUpCount)
+                if (stats.videoCount > 0) put(GalleryFilter.Videos, stats.videoCount)
+                stats.topAlbums.forEach { (album, count) -> put(GalleryFilter.Album(album), count) }
+            }
+        }
+        val effectiveFilter = if (g.usingSamples && g.filter !in filters) GalleryFilter.All else g.filter
         val filtered = GalleryStateMapper.applyFilter(allTiles, effectiveFilter)
         val sections = GalleryStateMapper.groupByDate(filtered)
         val summary = GalleryStateMapper.summarizeCloud(
@@ -222,7 +368,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             pcOnline = connection != ConnectionStatus.UNREACHABLE,
             autoBackupEnabled = settings.autoBackupEnabled,
             destinationLabel = settings.destinationLabel,
-            speedBytesPerSec = scopedQueue.sumOf { speed.byItemBytesPerSec[it.id] ?: 0L },
+            totalGalleryCount = if (useStatsSummary) stats?.totalCount ?: 0 else allTiles.size,
+            backedUpGalleryCount = if (useStatsSummary) stats?.backedUpCount ?: 0 else allTiles.count { it.isBackedUp },
         )
         GalleryUiState(
             pairedPc = paired,
@@ -235,6 +382,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             filteredTiles = filtered,
             sections = sections,
             filters = filters,
+            filterCounts = filterCounts,
             selectedFilter = effectiveFilter,
             selectedMediaIds = u.selectedIds,
             cloudSummary = when {
@@ -251,11 +399,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 else -> summary
             },
             settings = settings,
-            itemSpeeds = speed.byItemBytesPerSec,
+            itemSpeeds = emptyMap(),
             viewerMediaId = u.viewerMediaId,
             snackbarMessage = u.snackbar,
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), GalleryUiState())
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), GalleryUiState())
 
     val activeQueueBadgeCount: StateFlow<Int> = queue.combine(_settings) { rows, _ ->
         rows.count { row ->
@@ -265,6 +413,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
 
     init {
+        observeGalleryStats()
         refreshGallery()
         viewModelScope.launch {
             db.pairedPcDao().current()?.let { pc ->
@@ -296,6 +445,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         refreshGallery()
     }
 
+    @OptIn(kotlinx.coroutines.FlowPreview::class, ExperimentalCoroutinesApi::class)
+    private fun observeGalleryStats() {
+        viewModelScope.launch {
+            combine(_accessLevel, _galleryGeneration, savedVersions) { access, generation, versions ->
+                Triple(access, generation, versions)
+            }.debounce(200L).collectLatest { (access, _, versions) ->
+                if (access != GalleryAccessLevel.NOT_GRANTED) {
+                    _galleryStats.value = mediaSource.loadGalleryStats(versions)
+                }
+            }
+        }
+    }
+
     fun refreshGallery() {
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
@@ -304,14 +466,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (access == GalleryAccessLevel.NOT_GRANTED) {
                 if (!_usingSampleGallery.value) {
                     _galleryItems.value = emptyList()
+                    _galleryStats.value = null
                 }
                 _isLoadingGallery.value = false
                 return@launch
             }
-            _isLoadingGallery.value = true
-            val items = mediaSource.loadGalleryItems()
             _usingSampleGallery.value = false
-            _galleryItems.value = items
+            rememberedItems.clear()
+            _galleryItems.value = emptyList()
+            _galleryGeneration.value += 1
             _isLoadingGallery.value = false
             if (work.anyAuto()) work.request(scan = true)
         }
@@ -411,12 +574,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun unpair() {
         val pc = pairedPc.value ?: return
         viewModelScope.launch {
-            db.queueDao().pauseAutomatic(pc.targetId)
+            val target = pc.targetId
+            db.queueDao().pauseAutomatic(target)
             pairingRepo.unpair(pc)
-            work.setAuto(pc.targetId, false)
-            _settings.value = _settings.value.copy(autoChoices = _settings.value.autoChoices - pc.targetId)
+            db.queueDao().deleteForTarget(target)
+            db.historyDao().deleteForTarget(target)
+            val editor = prefs.edit()
+                .remove("cutoff:$target")
+                .remove("imported_$target")
+                .remove("auto:$target")
+            prefs.all.keys.filter { it.startsWith("baseline:$target:") }.forEach { editor.remove(it) }
+            editor.apply()
+            _settings.value = _settings.value.copy(autoChoices = _settings.value.autoChoices - target)
             work.scheduleAuto(work.anyAuto())
-            connections.value -= pc.targetId
+            connections.value -= target
             _snackbarMessage.value = "Forgot ${pc.pcName}. Other PCs are unchanged."
         }
     }
@@ -448,9 +619,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _selectedMediaIds.value = if (mediaId in current) current - mediaId else current + mediaId
     }
 
-    fun selectAllVisible() {
-        val visibleIds = uiState.value.filteredTiles.map { it.item.mediaId }.toSet()
-        _selectedMediaIds.value = visibleIds
+    fun selectAllVisible(presented: List<GalleryItem>) {
+        val items = if (_usingSampleGallery.value) uiState.value.filteredTiles.map { it.item } else presented
+        _selectedMediaIds.value = items.mapTo(mutableSetOf()) { it.mediaId }
     }
 
     fun clearSelection() {
@@ -481,7 +652,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun backUpAllPending() {
         viewModelScope.launch {
-            val candidates = uiState.value.allTiles.filter { it.canBackUp }.map { it.item }
+            val candidates = if (_usingSampleGallery.value || _accessLevel.value == GalleryAccessLevel.NOT_GRANTED) {
+                uiState.value.allTiles.filter { it.canBackUp }.map { it.item }
+            } else {
+                val queued = queueByMediaId.value
+                val collected = mutableListOf<GalleryItem>()
+                mediaSource.forEachPage { page ->
+                    for (item in page) {
+                        val row = queued[item.mediaId]?.takeIf { it.sourceVersion == item.sourceVersion }
+                        val phase = row?.let { runCatching { Phase.valueOf(it.phase) }.getOrNull() }
+                        if (phase == null || phase == Phase.FAILED || phase == Phase.CANCELLED) {
+                            collected.add(item)
+                        }
+                    }
+                }
+                collected
+            }
             if (candidates.isEmpty()) {
                 _snackbarMessage.value = "No new files to queue."
                 return@launch
@@ -490,10 +676,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun resolveItems(ids: Set<String>): List<GalleryItem> {
+        if (ids.isEmpty()) return emptyList()
+        val fromTiles = uiState.value.allTiles.filter { it.item.mediaId in ids }.map { it.item }
+        if (fromTiles.size == ids.size) return fromTiles
+        val seen = fromTiles.mapTo(HashSet()) { it.mediaId }
+        val extra = ids.filter { it !in seen }.mapNotNull { rememberedItems[it] }
+        return fromTiles + extra
+    }
+
     fun backUpSelected() {
         val ids = _selectedMediaIds.value
         if (ids.isEmpty()) return
-        val items = uiState.value.allTiles.filter { it.item.mediaId in ids }.map { it.item }
+        val items = resolveItems(ids)
         _selectedMediaIds.value = emptySet()
         viewModelScope.launch { enqueueItems(items) }
     }
@@ -504,8 +699,101 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { enqueueItems(items) }
     }
 
+    fun backUpDay(key: String) {
+        val day = LocalDate.parse(key)
+        val zone = ZoneId.systemDefault()
+        val start = day.atStartOfDay(zone).toInstant().toEpochMilli()
+        val end = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        viewModelScope.launch {
+            val queued = queue.value.associateBy { it.mediaId to it.sourceVersion }
+            val items = mediaSource.loadCaptureDay(start, end).filter { item ->
+                GalleryStateMapper.mapTile(item, queued[item.mediaId to item.sourceVersion]).canBackUp
+            }
+            if (items.isEmpty()) _snackbarMessage.value = "No new files to queue."
+            else enqueueItems(items)
+        }
+    }
+
     fun backUpSingle(item: GalleryItem) {
         viewModelScope.launch { enqueueItems(listOf(item)) }
+    }
+
+    fun deleteSelected() {
+        val ids = _selectedMediaIds.value
+        if (ids.isEmpty()) return
+        val items = resolveItems(ids)
+        if (items.isNotEmpty()) deleteItems(items)
+    }
+
+    fun deleteItems(items: List<GalleryItem>) {
+        if (items.isEmpty()) return
+        if (items.any { it.isSample }) {
+            _snackbarMessage.value = "Preview items cannot be deleted."
+            return
+        }
+        val targetIds = items.map { it.mediaId }.toSet()
+        viewModelScope.launch {
+            val matchingRows = queue.value.filter { it.mediaId in targetIds }
+            val committing = matchingRows.any {
+                it.phase == Phase.CHECKING_SAVED_FILE.name || it.phase == Phase.COMMITTING.name
+            }
+            if (committing) {
+                _snackbarMessage.value = "Wait for final backup check to finish before deleting."
+                return@launch
+            }
+            for (row in matchingRows) {
+                val phase = runCatching { Phase.valueOf(row.phase) }.getOrNull()
+                if (phase != null && !phase.isBackedUp && phase != Phase.CANCELLED) {
+                    repo.cancel(row.id)
+                }
+            }
+            when (val outcome = withContext(Dispatchers.IO) { mediaSource.prepareDelete(items) }) {
+                is com.backup.mobile.data.DeleteOutcome.Deleted -> finishLocalDelete(targetIds, outcome.count)
+                is com.backup.mobile.data.DeleteOutcome.NeedsConsent -> {
+                    _pendingDeleteConsent.value = DeleteConsentRequest(
+                        intentSender = outcome.intentSender,
+                        uris = outcome.uris,
+                        retryAfterConsent = android.os.Build.VERSION.SDK_INT < 30,
+                        mediaIds = targetIds,
+                    )
+                }
+                is com.backup.mobile.data.DeleteOutcome.Failed -> {
+                    _snackbarMessage.value = outcome.message
+                }
+            }
+        }
+    }
+
+    fun onDeleteConsentResult(granted: Boolean) {
+        val req = _pendingDeleteConsent.value ?: return
+        _pendingDeleteConsent.value = null
+        if (!granted) {
+            _snackbarMessage.value = "Delete cancelled."
+            return
+        }
+        viewModelScope.launch {
+            if (req.retryAfterConsent) {
+                when (val outcome = withContext(Dispatchers.IO) { mediaSource.retryDeleteAfterConsent(req.uris) }) {
+                    is com.backup.mobile.data.DeleteOutcome.Deleted -> finishLocalDelete(req.mediaIds, outcome.count)
+                    is com.backup.mobile.data.DeleteOutcome.NeedsConsent -> {
+                        _pendingDeleteConsent.value = req.copy(
+                            intentSender = outcome.intentSender,
+                            uris = outcome.uris,
+                        )
+                    }
+                    is com.backup.mobile.data.DeleteOutcome.Failed -> _snackbarMessage.value = outcome.message
+                }
+            } else {
+                finishLocalDelete(req.mediaIds, req.uris.size)
+            }
+        }
+    }
+
+    private fun finishLocalDelete(deletedIds: Set<String>, count: Int) {
+        if (_viewerMediaId.value in deletedIds) _viewerMediaId.value = null
+        _selectedMediaIds.value = _selectedMediaIds.value - deletedIds
+        refreshGallery()
+        _snackbarMessage.value = "Deleted $count ${if (count == 1) "item" else "items"} from this phone. Backed-up PC copies are untouched."
     }
 
     private suspend fun enqueueItems(items: List<GalleryItem>) {
@@ -564,7 +852,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val target = pairedPc.value?.targetId ?: return
         viewModelScope.launch {
             repo.resumeAll(target)
-            work.request(userInitiated = true, replace = true)
+            work.request(userInitiated = true, replace = false)
         }
     }
 
@@ -572,7 +860,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val target = pairedPc.value?.targetId ?: return
         viewModelScope.launch {
             repo.retryAllFailed(target)
-            work.request(userInitiated = true, replace = true)
+            work.request(userInitiated = true, replace = false)
         }
     }
 
@@ -584,7 +872,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun resumeItem(id: Long) {
         viewModelScope.launch {
-            if (repo.resume(id)) work.request(userInitiated = true, replace = true)
+            if (repo.resume(id)) work.request(userInitiated = true, replace = false)
         }
     }
 
@@ -596,6 +884,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     _snackbarMessage.value = "Checking final result — file already sent to PC and will not be deleted."
                 }
                 CancelResult.NOT_FOUND_OR_TERMINAL -> Unit
+            }
+        }
+    }
+
+    fun cancelAll() {
+        val target = pairedPc.value?.targetId ?: return
+        viewModelScope.launch {
+            val result = repo.cancelAll(target)
+            if (result.cancelledCount > 0) {
+                work.request()
+            }
+            if (result.checkingFinalResultCount > 0) {
+                _snackbarMessage.value = "Checking final result — files already sent to PC will not be deleted."
             }
         }
     }

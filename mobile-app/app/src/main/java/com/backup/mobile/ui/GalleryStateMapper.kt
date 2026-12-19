@@ -4,9 +4,10 @@ import com.backup.mobile.data.GalleryItem
 import com.backup.mobile.data.HistoryEntity
 import com.backup.mobile.data.QueueItemEntity
 import com.backup.mobile.domain.Phase
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Date
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 /** Semantic state role mapped onto [com.backup.mobile.ui.theme.LocalBackupColors]. */
@@ -50,6 +51,12 @@ sealed interface GalleryFilter {
     data class Album(val bucketName: String) : GalleryFilter {
         override val label: String get() = bucketName
     }
+}
+
+/** Paging grid item or date separator for [GalleryHomeScreen]. */
+sealed interface GalleryGridEntry {
+    data class DateHeader(val key: String, val title: String) : GalleryGridEntry
+    data class MediaItem(val item: GalleryItem) : GalleryGridEntry
 }
 
 /** One gallery item combined with its authoritative Room-backed cloud status. */
@@ -150,6 +157,63 @@ object GalleryStateMapper {
         }
     }
 
+    /**
+     * Filters out terminal items and places active and user-paused/in-progress items at the top.
+     */
+    fun sortActiveQueue(queue: List<QueueItemEntity>): List<QueueItemEntity> =
+        queue
+            .mapNotNull { row ->
+                val phase = runCatching { Phase.valueOf(row.phase) }.getOrNull() ?: return@mapNotNull null
+                if (phase.isBackedUp || phase == Phase.CANCELLED) return@mapNotNull null
+                row to phase
+            }
+            .sortedWith(
+                compareBy<Pair<QueueItemEntity, Phase>>(
+                    { (row, phase) ->
+                        when (phase) {
+                            Phase.UPLOADING -> 0
+                            Phase.COMMITTING -> 1
+                            Phase.CHECKING_SAVED_FILE -> 2
+                            Phase.PAUSED -> if (row.offsetHint > 0L || row.blockReason == "Paused by user") 3 else 6
+                            Phase.QUEUED -> 4
+                            Phase.WAITING_FOR_PC -> 5
+                            Phase.FAILED -> 7
+                            else -> 8
+                        }
+                    },
+                    { (row, phase) ->
+                        if (phase == Phase.PAUSED && (row.offsetHint > 0L || row.blockReason == "Paused by user")) {
+                            -row.updatedAt
+                        } else {
+                            0L
+                        }
+                    },
+                    { (row, _) -> row.id },
+                ),
+            )
+            .map { it.first }
+
+    fun mapTile(
+        item: GalleryItem,
+        row: QueueItemEntity?,
+        speedBytesPerSec: Long = 0L,
+    ): GalleryTileState {
+        val phase = row?.let { runCatching { Phase.valueOf(it.phase) }.getOrNull() }
+        val frac = uploadFraction(row)
+        val pct = (frac * 100f).toInt().coerceIn(0, 100)
+        val speed = if (phase == Phase.UPLOADING && row != null) speedBytesPerSec else 0L
+        return GalleryTileState(
+            item = item,
+            queueRow = row,
+            phase = phase,
+            uploadFraction = frac,
+            uploadPercent = pct,
+            speedBytesPerSec = speed,
+            statusLabel = qualifiedStatusLabel(phase, pct, row?.blockReason, speed),
+            tone = semanticToneFor(phase),
+        )
+    }
+
     fun mapTiles(
         gallery: List<GalleryItem>,
         queue: List<QueueItemEntity>,
@@ -159,20 +223,28 @@ object GalleryStateMapper {
         val byExactKey = queue.associateBy { it.mediaId to it.sourceVersion }
         return gallery.map { item ->
             val row = byExactKey[item.mediaId to item.sourceVersion]
-            val phase = row?.let { runCatching { Phase.valueOf(it.phase) }.getOrNull() }
-            val frac = uploadFraction(row)
-            val pct = (frac * 100f).toInt().coerceIn(0, 100)
-            val speed = if (phase == Phase.UPLOADING && row != null) itemSpeeds[row.id] ?: 0L else 0L
-            GalleryTileState(
-                item = item,
-                queueRow = row,
-                phase = phase,
-                uploadFraction = frac,
-                uploadPercent = pct,
-                speedBytesPerSec = speed,
-                statusLabel = qualifiedStatusLabel(phase, pct, row?.blockReason, speed),
-                tone = semanticToneFor(phase),
-            )
+            mapTile(item, row, row?.let { itemSpeeds[it.id] } ?: 0L)
+        }
+    }
+
+    fun countFilters(tiles: List<GalleryTileState>, filters: List<GalleryFilter>): Map<GalleryFilter, Int> {
+        var backedUp = 0
+        var notBackedUp = 0
+        var videos = 0
+        val albumCounts = HashMap<String, Int>()
+        for (tile in tiles) {
+            if (tile.isBackedUp) backedUp++ else notBackedUp++
+            if (tile.item.isVideo) videos++
+            albumCounts[tile.item.bucketName] = (albumCounts[tile.item.bucketName] ?: 0) + 1
+        }
+        return filters.associateWith { filter ->
+            when (filter) {
+                GalleryFilter.All -> tiles.size
+                GalleryFilter.NotBackedUp -> notBackedUp
+                GalleryFilter.BackedUp -> backedUp
+                GalleryFilter.Videos -> videos
+                is GalleryFilter.Album -> albumCounts[filter.bucketName] ?: 0
+            }
         }
     }
 
@@ -204,37 +276,51 @@ object GalleryStateMapper {
         return base
     }
 
+    fun dateHeaderFor(
+        dateTakenMillis: Long,
+        nowMillis: Long = System.currentTimeMillis(),
+        locale: Locale = Locale.getDefault(),
+    ): Pair<String, String> {
+        val zone = ZoneId.systemDefault()
+        val today = Instant.ofEpochMilli(nowMillis).atZone(zone).toLocalDate()
+        val yesterday = today.minusDays(1)
+        val date = Instant.ofEpochMilli(dateTakenMillis).atZone(zone).toLocalDate()
+        val title = when (date) {
+            today -> "Today"
+            yesterday -> "Yesterday"
+            else -> if (date.year == today.year) {
+                date.format(DateTimeFormatter.ofPattern("EEE, MMM d", locale))
+            } else {
+                date.format(DateTimeFormatter.ofPattern("MMM d, yyyy", locale))
+            }
+        }
+        return date.toString() to title
+    }
+
     fun groupByDate(
         tiles: List<GalleryTileState>,
         nowMillis: Long = System.currentTimeMillis(),
         locale: Locale = Locale.getDefault(),
     ): List<GalleryDateSection> {
         if (tiles.isEmpty()) return emptyList()
-        val dayKeyFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-        val sameYearFmt = SimpleDateFormat("EEE, MMM d", locale)
-        val otherYearFmt = SimpleDateFormat("MMM d, yyyy", locale)
-
-        val nowCal = Calendar.getInstance().apply { timeInMillis = nowMillis }
-        val todayKey = dayKeyFmt.format(nowCal.time)
-        val yesterdayCal = (nowCal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
-        val yesterdayKey = dayKeyFmt.format(yesterdayCal.time)
-        val currentYear = nowCal.get(Calendar.YEAR)
+        val zone = ZoneId.systemDefault()
+        val today = Instant.ofEpochMilli(nowMillis).atZone(zone).toLocalDate()
+        val yesterday = today.minusDays(1)
+        val currentYear = today.year
+        val sameYearFmt = DateTimeFormatter.ofPattern("EEE, MMM d", locale)
+        val otherYearFmt = DateTimeFormatter.ofPattern("MMM d, yyyy", locale)
 
         val grouped = LinkedHashMap<String, MutableList<GalleryTileState>>()
         val titles = HashMap<String, String>()
         for (tile in tiles) {
-            val d = Date(tile.item.dateTakenMillis)
-            val key = dayKeyFmt.format(d)
+            val date: LocalDate = Instant.ofEpochMilli(tile.item.dateTakenMillis).atZone(zone).toLocalDate()
+            val key = date.toString()
             grouped.getOrPut(key) { mutableListOf() }.add(tile)
             if (key !in titles) {
-                titles[key] = when (key) {
-                    todayKey -> "Today"
-                    yesterdayKey -> "Yesterday"
-                    else -> {
-                        val itemCal = Calendar.getInstance().apply { timeInMillis = tile.item.dateTakenMillis }
-                        if (itemCal.get(Calendar.YEAR) == currentYear) sameYearFmt.format(d)
-                        else otherYearFmt.format(d)
-                    }
+                titles[key] = when (date) {
+                    today -> "Today"
+                    yesterday -> "Yesterday"
+                    else -> if (date.year == currentYear) date.format(sameYearFmt) else date.format(otherYearFmt)
                 }
             }
         }
@@ -251,6 +337,8 @@ object GalleryStateMapper {
         autoBackupEnabled: Boolean,
         destinationLabel: String = "Home PC",
         speedBytesPerSec: Long = 0L,
+        totalGalleryCount: Int = tiles.size,
+        backedUpGalleryCount: Int = tiles.count { it.isBackedUp },
     ): CloudSummary {
         val phases = queue.mapNotNull { row ->
             runCatching { Phase.valueOf(row.phase) }.getOrNull()?.let { row to it }
@@ -261,9 +349,7 @@ object GalleryStateMapper {
         val offlineRows = phases.filter { it.second == Phase.WAITING_FOR_PC }
         val failedRows = phases.filter { it.second == Phase.FAILED }
 
-        val backedUpGalleryCount = tiles.count { it.isBackedUp }
-        val totalGalleryCount = tiles.size
-        val unbackedGalleryCount = tiles.count { !it.isBackedUp }
+        val unbackedGalleryCount = totalGalleryCount - backedUpGalleryCount
         val remainingQueueCount = activeRows.size + queuedRows.size + pausedRows.size + offlineRows.size
 
         if (activeRows.isNotEmpty()) {

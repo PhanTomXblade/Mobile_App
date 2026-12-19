@@ -3,6 +3,7 @@ package com.backup.mobile.pairing
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -15,7 +16,9 @@ fun interface LanDiscovery {
 
 /** DNS-SD is only an address hint. Every candidate must still pass the pinned TLS handshake. */
 class PcDiscovery(context: Context) : LanDiscovery {
-    private val nsd = context.getSystemService(NsdManager::class.java)
+    private val appContext = context.applicationContext
+    private val nsd = appContext.getSystemService(NsdManager::class.java)
+    private val wifi = appContext.getSystemService(WifiManager::class.java)
 
     @Suppress("DEPRECATION")
     override suspend fun find(pin: String): Pair<String, Int>? = withTimeoutOrNull(6_000L) {
@@ -23,9 +26,18 @@ class PcDiscovery(context: Context) : LanDiscovery {
             val pending = ArrayDeque<NsdServiceInfo>()
             var resolving = false
             val closed = AtomicBoolean()
+            val multicastLock = runCatching {
+                wifi?.createMulticastLock("cloudroid-mdns")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }.getOrNull()
             lateinit var listener: NsdManager.DiscoveryListener
             fun close() {
-                if (closed.compareAndSet(false, true)) runCatching { nsd.stopServiceDiscovery(listener) }
+                if (closed.compareAndSet(false, true)) {
+                    runCatching { nsd.stopServiceDiscovery(listener) }
+                    runCatching { if (multicastLock?.isHeld == true) multicastLock.release() }
+                }
             }
             fun resolveNext() {
                 if (resolving || pending.isEmpty() || closed.get()) return
@@ -40,7 +52,8 @@ class PcDiscovery(context: Context) : LanDiscovery {
                     override fun onServiceResolved(info: NsdServiceInfo) {
                         val host = info.host?.hostAddress
                         val fingerprint = info.attributes["fp"]?.decodeToString()
-                        if (fingerprint == pin && host != null && PairingQrParser.isLocalNetworkHost(host) &&
+                        if (fingerprint.equals(pin, ignoreCase = true) && host != null &&
+                            PairingQrParser.isLocalNetworkHost(host) &&
                             info.port in 1..65535 && continuation.isActive
                         ) {
                             close()
@@ -73,7 +86,10 @@ class PcDiscovery(context: Context) : LanDiscovery {
                 override fun onStopDiscoveryFailed(type: String, code: Int) = Unit
             }
             runCatching { nsd.discoverServices("_mobilebackup._tcp.", NsdManager.PROTOCOL_DNS_SD, listener) }
-                .onFailure { continuation.resume(null) }
+                .onFailure {
+                    close()
+                    if (continuation.isActive) continuation.resume(null)
+                }
             continuation.invokeOnCancellation { close() }
         }
     }

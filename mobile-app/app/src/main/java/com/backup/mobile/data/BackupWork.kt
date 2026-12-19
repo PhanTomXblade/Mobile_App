@@ -44,7 +44,9 @@ class BackupWork(private val context: Context) {
     val prefs = context.getSharedPreferences("backup_cloud_prefs", Context.MODE_PRIVATE)
     private val manager = WorkManager.getInstance(context)
     private val constraints get() = Constraints.Builder()
-        .setRequiredNetworkType(NetworkType.CONNECTED)
+        .setRequiredNetworkType(
+            if (prefs.getBoolean("wifi_only", true)) NetworkType.UNMETERED else NetworkType.CONNECTED,
+        )
         .setRequiresCharging(prefs.getBoolean("charging_only", false))
         .build()
 
@@ -199,12 +201,10 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
         try {
             withTimeoutOrNull(8 * 60_000L) {
                 lease.withLock {
-                    if (inputData.getBoolean("manual", false) && runAttemptCount == 0) {
-                        try {
-                            setForeground(getForegroundInfo())
-                        } catch (_: IllegalStateException) {
-                            // Android deferred this request. Continue within the bounded worker slice.
-                        }
+                    try {
+                        setForeground(getForegroundInfo())
+                    } catch (_: IllegalStateException) {
+                        // Android deferred foreground promotion. Continue within the bounded worker slice.
                     }
                     drain()
                 }
@@ -214,9 +214,9 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
         } catch (_: PcOfflineException) {
             Result.retry()
         } catch (_: TransferFailure) {
-            Result.retry()
+            Result.failure()
         } catch (_: SecurityException) {
-            Result.retry()
+            Result.failure()
         }
     }
 
@@ -264,8 +264,10 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    if (e is PcOfflineException) offline.add(target)
-                    retry.add(target)
+                    if (e is PcOfflineException) {
+                        offline.add(target)
+                        retry.add(target)
+                    }
                     null
                 }
             }

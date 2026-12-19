@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
-  mkdirSync, statfsSync, closeSync, fstatSync, fsyncSync, ftruncateSync, linkSync, openSync, readdirSync, unlinkSync, writeSync,
+  mkdirSync, statfsSync, closeSync, fstatSync, fsyncSync, ftruncateSync, linkSync, openSync, promises as fsPromises,
+  readdirSync, unlinkSync, writeSync,
 } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -32,14 +33,68 @@ export class DuplicateCandidate extends StorageError {
   }
 }
 type Hash = { byte_length: number; sha256: string };
+
+export class HashWorkerPool {
+  private active = 0;
+  private readonly waiters: Array<() => void> = [];
+
+  constructor(private maxConcurrency = Math.max(1, Number(process.env.BACKUP_HASH_WORKERS) || 2)) {}
+
+  get activeCount() {
+    return this.active;
+  }
+
+  get maxWorkers() {
+    return this.maxConcurrency;
+  }
+
+  setMaxConcurrency(limit: number) {
+    this.maxConcurrency = Math.max(1, limit);
+    this.drain();
+  }
+
+  tryAcquire(): boolean {
+    if (this.active >= this.maxConcurrency) return false;
+    this.active++;
+    return true;
+  }
+
+  acquireDirect() {
+    this.active++;
+  }
+
+  release() {
+    this.active = Math.max(0, this.active - 1);
+    this.drain();
+  }
+
+  enqueue(waiter: () => void) {
+    this.waiters.push(waiter);
+    this.drain();
+  }
+
+  private drain() {
+    while (this.active < this.maxConcurrency && this.waiters.length > 0) {
+      this.waiters.shift()?.();
+    }
+  }
+}
+
+export const globalHashPool = new HashWorkerPool();
+
 type Options = {
   now?: () => number;
   checkpoint?: (point: "hashing" | "before-intent" | "prepared" | "published" | "recorded" | "cleaned") => void;
+  hashPool?: HashWorkerPool;
+  maxHashWorkers?: number;
+  hashRetryBaseMs?: number;
+  hashWorkerFactory?: (file: string, expected: string) => Promise<Hash>;
 };
 
 const schema = `
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = FULL;
+  PRAGMA busy_timeout = 5000;
   CREATE TABLE IF NOT EXISTS destination (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
     id TEXT NOT NULL, root_id TEXT NOT NULL, staging_id TEXT NOT NULL
@@ -68,12 +123,16 @@ function safeName(filename: string, suffix = "") {
   const ext = path.extname(base);
   const supported = /^\.(avif|bmp|dng|gif|heic|heif|jpe?g|png|tiff?|webp|3gp|avi|m4v|mkv|mov|mp4|mpeg|webm)$/i;
   const extension = supported.test(ext) ? ext : ".bin";
-  let name = base.slice(0, base.length - ext.length)
+  const name = base.slice(0, base.length - ext.length)
     .replace(/[^\p{L}\p{M}\p{N} _.-]/gu, "_")
     .replace(/^[ .]+|[ .]+$/g, "");
-  if (!name || /^(con|prn|aux|nul|com\d|lpt\d)([ .]|$)/i.test(name)) name = "Media";
-  const shortened = name.slice(0, 120 - suffix.length - extension.length).replace(/[\ud800-\udbff]$/, "");
-  return shortened + suffix + extension;
+  const shortened = name.slice(0, 120 - suffix.length - extension.length)
+    .replace(/[\ud800-\udbff]$/, "")
+    .replace(/^[ .]+|[ .]+$/g, "");
+  const safeBase = !shortened || /^(con|prn|aux|nul|com[\d¹²³]|lpt[\d¹²³])([ .]|$)/i.test(shortened)
+    ? "Media"
+    : shortened;
+  return safeBase + suffix + extension;
 }
 
 // Accept an album label, never a client-specified path. Use a single visible
@@ -114,11 +173,18 @@ export class Storage {
   private readonly db: DatabaseSync;
   private readonly now: () => number;
   private readonly workers = new Set<Worker>();
+  private readonly activePatches = new Set<string>();
+  private readonly queuedHashes = new Set<string>();
+  private readonly hashFailures = new Map<string, { count: number; nextAllowedAt: number }>();
+  private readonly hashPool: HashWorkerPool;
+  private readonly hashRetryBaseMs: number;
   private evidence = new Map<string, { id: string; expires: number; valid: boolean }>();
   private closed = false;
 
   constructor(private readonly root: string, dbPath: string, private readonly options: Options = {}) {
     this.now = options.now ?? Date.now;
+    this.hashPool = options.hashPool ?? (options.maxHashWorkers ? new HashWorkerPool(options.maxHashWorkers) : globalHashPool);
+    this.hashRetryBaseMs = options.hashRetryBaseMs ?? 1000;
     if (!/^[a-z]:\\/i.test(root)) throw new StorageError(400, "Choose a local NTFS folder");
     this.rootId = directoryId(root);
     this.db = new DatabaseSync(dbPath);
@@ -161,9 +227,20 @@ export class Storage {
       `);
       this.db.exec("UPDATE uploads SET state='SEALED' WHERE state='HASHING'");
       // A PREPARED intent is the phone's durable authorization to publish.
-      // Finish it before accepting another same-content commit.
+      // Finish it before accepting another same-content commit, isolating corrupt intents.
       const intents = this.db.prepare("SELECT * FROM uploads WHERE state='COMMITTING'").all();
-      for (const intent of intents) this.publish(intent as Upload);
+      for (const intent of intents) {
+        try {
+          this.publish(intent as Upload);
+        } catch (err) {
+          if (err instanceof StorageError) {
+            this.db.prepare("UPDATE uploads SET state='FAILED' WHERE upload_id=? AND state='COMMITTING'")
+              .run((intent as Upload).upload_id);
+          } else {
+            throw err;
+          }
+        }
+      }
       this.cleanup();
     } catch (error) {
       this.db.close();
@@ -304,7 +381,7 @@ export class Storage {
     };
   }
 
-  patch(device: string, id: string, offset: number, bytes: Buffer) {
+  private preparePatch(device: string, id: string, offset: number, bytes: Buffer) {
     const row = this.owned(device, id);
     if (row.state !== "RECEIVING" || row.durable_offset !== offset) {
       throw new StorageError(409, "Refresh the upload offset");
@@ -316,6 +393,24 @@ export class Storage {
     if (!stat?.isFile() || identity(stat) !== row.staged_id) {
       throw new StorageError(409, "Staged file changed");
     }
+    return { row, end, file };
+  }
+
+  private finishPatch(device: string, id: string, offset: number, end: number, stagedId: string, uploadLength: number) {
+    const saved = inspect(this.stage(id));
+    if (!saved?.isFile() || identity(saved) !== stagedId || saved.size !== BigInt(end)) {
+      throw new StorageError(409, "Staged file changed during transfer");
+    }
+    const seal = end === uploadLength ? randomUUID() : null;
+    const res = this.db.prepare(`UPDATE uploads SET durable_offset=?, touched=?, state=?,
+      sealed_version=?, staged_version=? WHERE upload_id=? AND state='RECEIVING' AND durable_offset=?`)
+      .run(end, this.now(), seal ? "SEALED" : "RECEIVING", seal, version(saved), id, offset);
+    if (res.changes !== 1) throw new StorageError(409, "Refresh the upload offset");
+    return this.status(device, id);
+  }
+
+  patch(device: string, id: string, offset: number, bytes: Buffer) {
+    const { row, end, file } = this.preparePatch(device, id, offset, bytes);
     const fd = openSync(file, "r+");
     try {
       const opened = fstatSync(fd, { bigint: true });
@@ -334,50 +429,117 @@ export class Storage {
     } finally {
       closeSync(fd);
     }
-    const saved = inspect(file);
-    if (!saved?.isFile() || identity(saved) !== row.staged_id || saved.size !== BigInt(end)) {
-      throw new StorageError(409, "Staged file changed during transfer");
-    }
-    const seal = end === row.upload_length ? randomUUID() : null;
-    this.db.prepare(`UPDATE uploads SET durable_offset=?, touched=?, state=?,
-      sealed_version=?, staged_version=? WHERE upload_id=?`)
-      .run(end, this.now(), seal ? "SEALED" : "RECEIVING", seal, version(saved), id);
-    return this.status(device, id);
+    return this.finishPatch(device, id, offset, end, row.staged_id, row.upload_length);
   }
 
-  private hash(file: string, expected: string): Promise<Hash> {
+  async patchAsync(device: string, id: string, offset: number, bytes: Buffer) {
+    if (this.activePatches.has(id)) throw new StorageError(409, "Refresh the upload offset");
+    this.activePatches.add(id);
+    try {
+      const { row, end, file } = this.preparePatch(device, id, offset, bytes);
+      const fh = await fsPromises.open(file, "r+");
+      try {
+        const opened = await fh.stat({ bigint: true });
+        if (identity(opened) !== row.staged_id || opened.nlink !== 1n || opened.size < offset) {
+          throw new StorageError(409, "Staged file changed");
+        }
+        if (opened.size > offset) await fh.truncate(offset);
+        let written = 0;
+        while (written < bytes.length) {
+          const res = await fh.write(bytes, written, bytes.length - written, offset + written);
+          if (!res.bytesWritten) throw new StorageError(507, "Cannot save more bytes");
+          written += res.bytesWritten;
+        }
+        await fh.datasync();
+      } finally {
+        await fh.close();
+      }
+      if (this.closed) throw new StorageError(503, "Check the PC and backup folder");
+      return this.finishPatch(device, id, offset, end, row.staged_id, row.upload_length);
+    } finally {
+      this.activePatches.delete(id);
+    }
+  }
+
+  private hash(file: string, expected: string, preAcquired = false): Promise<Hash> {
+    if (!preAcquired) this.hashPool.acquireDirect();
+    if (this.options.hashWorkerFactory) {
+      return this.options.hashWorkerFactory(file, expected).finally(() => {
+        this.hashPool.release();
+      });
+    }
     return new Promise((resolve, reject) => {
+      let settled = false;
       const worker = new Worker(new URL("./hash.js", import.meta.url), { workerData: { file, expected } });
       this.workers.add(worker);
-      worker.once("message", resolve);
-      worker.once("error", reject);
+      const release = () => {
+        if (settled) return;
+        settled = true;
+        this.hashPool.release();
+      };
+      worker.once("message", value => {
+        release();
+        resolve(value as Hash);
+      });
+      worker.once("error", err => {
+        release();
+        reject(err);
+      });
       worker.once("exit", () => {
         this.workers.delete(worker);
+        release();
         reject(new StorageError(503, "Verification interrupted"));
       });
     });
   }
 
   private beginHash(row: Upload) {
-    if (this.workers.size >= 2) return;
+    if (this.closed || this.queuedHashes.has(row.upload_id)) return;
+    const failure = this.hashFailures.get(row.upload_id);
+    if (failure && this.now() < failure.nextAllowedAt) return;
+    if (!this.hashPool.tryAcquire()) {
+      this.queuedHashes.add(row.upload_id);
+      this.hashPool.enqueue(() => {
+        this.queuedHashes.delete(row.upload_id);
+        if (this.closed) return;
+        const latest = this.db.prepare("SELECT * FROM uploads WHERE upload_id=?").get(row.upload_id) as Upload | undefined;
+        if (latest && latest.state === "SEALED" && latest.sealed_version === row.sealed_version) {
+          this.beginHash(latest);
+        }
+      });
+      return;
+    }
     const file = this.stage(row.upload_id);
-    if (!matches(file, row.staged_version)) throw new StorageError(409, "Sealed file changed");
+    if (!matches(file, row.staged_version)) {
+      this.hashPool.release();
+      throw new StorageError(409, "Sealed file changed");
+    }
     this.db.prepare("UPDATE uploads SET state='HASHING' WHERE upload_id=?").run(row.upload_id);
     row.state = "HASHING";
     this.options.checkpoint?.("hashing");
-    this.hash(file, row.staged_version).then((result) => {
+    this.hash(file, row.staged_version, true).then((result) => {
       if (this.closed) return;
       this.assertAvailable();
       if (result.byte_length !== row.upload_length || !matches(file, row.staged_version)) {
         throw new StorageError(409, "Sealed file changed");
       }
+      this.hashFailures.delete(row.upload_id);
       this.db.prepare(`UPDATE uploads SET state='HASH_READY', sha256=?, touched=?
         WHERE upload_id=? AND state='HASHING' AND sealed_version=?`)
         .run(result.sha256, this.now(), row.upload_id, row.sealed_version!);
     }).catch(() => {
       if (this.closed) return;
-      this.db.prepare("UPDATE uploads SET state='SEALED' WHERE upload_id=? AND state='HASHING'")
-        .run(row.upload_id);
+      const count = (this.hashFailures.get(row.upload_id)?.count ?? 0) + 1;
+      if (count >= 3) {
+        this.hashFailures.delete(row.upload_id);
+        this.db.prepare("UPDATE uploads SET state='FAILED' WHERE upload_id=? AND state='HASHING'")
+          .run(row.upload_id);
+      } else {
+        const delayMs = this.hashRetryBaseMs * (2 ** (count - 1));
+        this.hashFailures.set(row.upload_id, { count, nextAllowedAt: this.now() + delayMs });
+        this.db.prepare("UPDATE uploads SET state='SEALED' WHERE upload_id=? AND state='HASHING'")
+          .run(row.upload_id);
+      }
     });
   }
 
@@ -477,12 +639,35 @@ export class Storage {
     return Receipt.parse(JSON.parse(row.receipt));
   }
 
-  operation(device: string, operation: string) {
+  operation(device: string, operation: string, destination?: string) {
     this.assertAvailable();
-    const row = this.db.prepare("SELECT upload_id FROM uploads WHERE device_id=? AND operation_id=?").get(device, operation);
+    if (destination !== undefined && destination !== this.destinationId) {
+      throw new StorageError(403, "Wrong destination");
+    }
+    const row = this.db.prepare("SELECT * FROM uploads WHERE device_id=? AND operation_id=?")
+      .get(device, operation) as Upload | undefined;
     if (!row) throw new StorageError(404, "Unknown operation");
-    const upload = this.owned(device, String(row.upload_id));
-    return upload.state === "COMMITTED" ? this.readReceipt(upload) : null;
+    if (destination === undefined) {
+      const upload = this.owned(device, row.upload_id);
+      return upload.state === "COMMITTED" ? this.readReceipt(upload) : null;
+    }
+    if (row.retired || (row.state === "FAILED" && row.final_name)) {
+      throw new StorageError(409, "Check the saved file and backup folder");
+    }
+    if (row.state === "EXPIRED" || row.state === "FAILED") {
+      throw new StorageError(422, "Upload ended before publication");
+    }
+    if (row.state === "COMMITTED") {
+      try {
+        return this.readReceipt(row);
+      } catch (error) {
+        if (error instanceof StorageError && error.status === 410) {
+          throw new StorageError(409, "Saved file missing");
+        }
+        throw error;
+      }
+    }
+    return row.state === "COMMITTING" ? null : undefined;
   }
 
   receipts(device: string, after?: string) {
@@ -591,13 +776,24 @@ export class Storage {
       WHERE state IN ('RECEIVING','SEALED','HASH_READY') AND touched < ?`).run(cutoff);
     const pending = this.db.prepare(`SELECT upload_id, staged_id FROM uploads
       WHERE upload_id=? AND state IN ('EXPIRED','COMMITTED')`);
+    const known = this.db.prepare("SELECT 1 FROM uploads WHERE upload_id=?");
+    const orphanCutoff = this.now() - 60 * 60 * 1000;
     let removed = 0;
     for (const name of readdirSync(this.staging)) {
       if (!name.endsWith(".part")) continue;
-      const row = pending.get(name.slice(0, -5));
+      const id = name.slice(0, -5);
+      if (this.activePatches.has(id) || this.queuedHashes.has(id)) continue;
+      const row = pending.get(id);
       if (row) {
         this.removeStage(row as Upload);
         removed++;
+      } else if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) && !known.get(id)) {
+        const file = this.stage(id);
+        const stat = inspect(file);
+        if (stat?.isFile() && Number(stat.mtimeMs) < orphanCutoff) {
+          unlinkSync(file);
+          removed++;
+        }
       }
     }
     return removed;
@@ -606,6 +802,7 @@ export class Storage {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.queuedHashes.clear();
     for (const worker of this.workers) void worker.terminate();
     this.db.close();
   }

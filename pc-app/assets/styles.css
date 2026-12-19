@@ -1,24 +1,26 @@
 :root {
-  --bg: #f8f9fa;
-  --surface: #fdfcfb;
-  --surface-alt: #eef1f6;
-  --text: #1b1c1e;
-  --muted: #5b6068;
-  --border: #d7dce3;
-  --primary: #0b57d0;
+  --bg: #ecfdf5;
+  --bg-gradient: linear-gradient(135deg, #ecfdf5 0%, #d1fae5 52%, #ccfbf1 100%);
+  --surface: rgba(255, 255, 255, 0.88);
+  --surface-alt: #e2f6ec;
+  --text: #0b2219;
+  --muted: #35584a;
+  --border: #a7dfc6;
+  --primary: #059669;
+  --primary-gradient: linear-gradient(135deg, #059669 0%, #0d9488 100%);
   --on-primary: #ffffff;
 
   --waiting: #9a6700;
   --waiting-bg: #fff1d0;
   --waiting-fg: #4d3200;
 
-  --transferring: #0b57d0;
-  --transferring-bg: #d3e3fd;
-  --transferring-fg: #041e49;
+  --transferring: #0284c7;
+  --transferring-bg: #e0f2fe;
+  --transferring-fg: #082f49;
 
-  --verified: #146c2e;
-  --verified-bg: #c4eed0;
-  --verified-fg: #072711;
+  --verified: #047857;
+  --verified-bg: #a7f3d0;
+  --verified-fg: #022c22;
 
   --failed: #b3261e;
   --failed-bg: #f9dedc;
@@ -27,26 +29,28 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #121316;
-    --surface: #1b1d21;
-    --surface-alt: #25282e;
-    --text: #e6e8ec;
-    --muted: #a4aab4;
-    --border: #343840;
-    --primary: #a8c7fa;
-    --on-primary: #062e6f;
+    --bg: #051a13;
+    --bg-gradient: linear-gradient(135deg, #051a13 0%, #092a1f 52%, #0b352c 100%);
+    --surface: rgba(12, 34, 26, 0.88);
+    --surface-alt: #133629;
+    --text: #e2f5ec;
+    --muted: #9bc4b2;
+    --border: #215744;
+    --primary: #34d399;
+    --primary-gradient: linear-gradient(135deg, #10b981 0%, #14b8a6 100%);
+    --on-primary: #022c22;
 
     --waiting: #f2c97d;
     --waiting-bg: #4d3800;
     --waiting-fg: #ffe7b3;
 
-    --transferring: #a8c7fa;
-    --transferring-bg: #0842a0;
-    --transferring-fg: #d3e3fd;
+    --transferring: #38bdf8;
+    --transferring-bg: #075985;
+    --transferring-fg: #e0f2fe;
 
-    --verified: #6dd58c;
-    --verified-bg: #0f5223;
-    --verified-fg: #c4eed0;
+    --verified: #34d399;
+    --verified-bg: #065f46;
+    --verified-fg: #d1fae5;
 
     --failed: #f2b8b5;
     --failed-bg: #8c1d18;
@@ -60,8 +64,9 @@
 
 body {
   margin: 0;
+  min-height: 100vh;
   font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
-  background: var(--bg);
+  background: var(--bg-gradient);
   color: var(--text);
   line-height: 1.45;
 }
@@ -80,6 +85,8 @@ body {
   border: 1px solid var(--border);
   border-radius: 14px;
   padding: 16px 18px;
+  box-shadow: 0 4px 16px rgba(4, 120, 87, 0.08);
+  backdrop-filter: blur(8px);
 }
 
 .status-card[data-tone="waiting"] {
@@ -220,8 +227,8 @@ select:focus-visible {
 }
 
 .btn-primary {
-  background: var(--primary);
-  border-color: var(--primary);
+  background: var(--primary-gradient);
+  border-color: transparent;
   color: var(--on-primary);
 }
 

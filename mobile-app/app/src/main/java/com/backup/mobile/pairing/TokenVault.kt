@@ -53,7 +53,7 @@ class TokenVault(context: Context) : TokenStore {
 
     private fun prefKey(deviceId: String) = "token_$deviceId"
 
-    private fun key(): SecretKey {
+    private fun key(): SecretKey = synchronized(keyLock) {
         val ks = KeyStore.getInstance(ANDROID_KS).apply { load(null) }
         (ks.getKey(ALIAS, null) as? SecretKey)?.let { return it }
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KS)
@@ -68,6 +68,7 @@ class TokenVault(context: Context) : TokenStore {
     }
 
     private companion object {
+        val keyLock = Any()
         const val PREFS = "backup_token_vault"
         const val ANDROID_KS = "AndroidKeyStore"
         const val ALIAS = "backup_device_token_v1"

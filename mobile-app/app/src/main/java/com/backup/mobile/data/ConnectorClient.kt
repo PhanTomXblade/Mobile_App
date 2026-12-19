@@ -10,6 +10,7 @@ import com.backup.mobile.wire.UploadStatus
 import com.backup.mobile.wire.WireJson
 import java.io.IOException
 import java.io.InputStream
+import java.security.MessageDigest
 import java.util.Base64
 import javax.net.ssl.SSLException
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +19,7 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.Serializable
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -34,7 +36,7 @@ private data class Connection(
 )
 
 @Serializable
-private data class Candidate(val error: String, val receipt: Receipt)
+private data class Candidate(val error: String, val receipt: Receipt? = null)
 
 @Serializable
 private data class Evidence(val evidence_id: String, val valid: Boolean)
@@ -44,12 +46,15 @@ data class UploadMetadata(val date: String?, val album: String?)
 
 class PcOfflineException(message: String = "Waiting for the PC to reconnect") : Exception(message)
 class UploadExpired : Exception("Upload expired on PC. Retry to start a new upload.")
+private class CommitRejected : Exception()
+internal class CommitEnded : Exception("The PC could not save this upload. Retry to start a new upload.")
+internal class CommitNeedsAttention(message: String) : Exception(message)
 
 /** One pinned TLS session, scoped to the pairing from which the token was loaded. */
 internal class ConnectorClient(
     val pc: PairedPcEntity,
     private val token: String,
-    private val beforeRequest: suspend () -> Unit = {},
+    private val beforeRequest: suspend (Request) -> Unit = {},
 ) {
     @Volatile private var albumFolders = false
     private val origin = "https://${PinnedTls.authority(pc.host)}:${pc.port}"
@@ -70,11 +75,12 @@ internal class ConnectorClient(
     }
 
     private suspend fun <T> send(request: Request.Builder, handle: (Response) -> T): T {
-        beforeRequest()
+        val outgoing = request.build()
+        beforeRequest(outgoing)
         return withContext(Dispatchers.IO) {
             try {
                 runInterruptible {
-                    http.newCall(request.build()).execute().use { reply ->
+                    http.newCall(outgoing).execute().use { reply ->
                         when (reply.code) {
                             401, 403 -> throw TransferFailure("Access revoked. Pair with this PC again.")
                             507 -> throw TransferFailure("Free space on the PC, then retry.")
@@ -138,8 +144,11 @@ internal class ConnectorClient(
             val location = reply.header("Location")?.let { reply.request.url.resolve(it) }
                 ?: throw TransferFailure("Missing upload address")
             val id = safeId(location.pathSegments.last())
+            val expected = "$collection/$id".toHttpUrl()
             // Never follow a URL supplied by the PC or forward credentials to another origin.
-            if (location.toString() != "$collection/$id") throw TransferFailure("Invalid upload address")
+            if (location.scheme != expected.scheme || location.host != expected.host ||
+                location.port != expected.port || location.encodedPath != expected.encodedPath
+            ) throw TransferFailure("Invalid upload address")
             id
         }
     }
@@ -151,20 +160,37 @@ internal class ConnectorClient(
             ?: throw TransferFailure("Invalid PC resume offset")
     }
 
-    /** A lost PATCH response is recovered from HEAD, including a fully received file. */
+    /**
+     * A lost PATCH response is recovered from HEAD, including a fully received file.
+     * Computes per-chunk SHA-256 (`Upload-Checksum`) and, when starting from offset 0 without
+     * an existing [QueueItemEntity.sourceSha256], returns the single-pass full-file SHA-256 hex.
+     */
     suspend fun upload(
         item: QueueItemEntity,
         openSource: (Long) -> InputStream,
         onOffset: suspend (Long) -> Unit,
-    ) = withContext(Dispatchers.IO) {
+    ): String? = withContext(Dispatchers.IO) {
         val id = safeId(requireNotNull(item.uploadId))
         val buffer = ByteArray(minOf(2 * 1024 * 1024L, item.sizeBytes).toInt())
         val streamType = "application/offset+octet-stream".toMediaType()
+        val chunkHasher = MessageDigest.getInstance("SHA-256")
+        val encoder = Base64.getEncoder()
+        var fullHasher: MessageDigest? = null
+        var hashedBytes = 0L
         try {
             repeat(3) {
                 var offset = head(id, item.sizeBytes)
                 onOffset(offset)
-                if (offset == item.sizeBytes) return@withContext
+                if (offset == item.sizeBytes) {
+                    val digest = fullHasher
+                    return@withContext if (digest != null && hashedBytes == item.sizeBytes) {
+                        digest.digest().joinToString("") { "%02x".format(it) }
+                    } else null
+                }
+                fullHasher = if (item.sourceSha256 == null && offset == 0L) {
+                    MessageDigest.getInstance("SHA-256")
+                } else null
+                hashedBytes = 0L
                 openSource(offset).use { stream ->
                     while (offset < item.sizeBytes) {
                         val count = minOf(buffer.size.toLong(), item.sizeBytes - offset).toInt()
@@ -174,35 +200,60 @@ internal class ConnectorClient(
                             if (read <= 0) throw TransferFailure("Media changed. Refresh the gallery.")
                             filled += read
                         }
+                        chunkHasher.reset()
+                        chunkHasher.update(buffer, 0, count)
+                        val chunkChecksum = "sha256 ${encoder.encodeToString(chunkHasher.digest())}"
                         val body = object : RequestBody() {
                             override fun contentType(): MediaType = streamType
                             override fun contentLength(): Long = count.toLong()
                             override fun writeTo(sink: BufferedSink) {
                                 var pos = 0
+                                var pendingBytes = 0L
+                                var lastReportNs = System.nanoTime()
                                 while (pos < count) {
                                     val slice = minOf(64 * 1024, count - pos)
                                     sink.write(buffer, pos, slice)
-                                    TransferSpeedTracker.record(item.id, slice.toLong())
                                     pos += slice
+                                    pendingBytes += slice.toLong()
+                                    val nowNs = System.nanoTime()
+                                    if (pendingBytes >= 256 * 1024L || nowNs - lastReportNs >= 250_000_000L) {
+                                        TransferSpeedTracker.record(item.id, pendingBytes, nowNs / 1_000_000L)
+                                        pendingBytes = 0L
+                                        lastReportNs = nowNs
+                                    }
+                                }
+                                if (pendingBytes > 0L) {
+                                    TransferSpeedTracker.record(item.id, pendingBytes)
                                 }
                             }
                         }
                         val req = tus("/uploads/$id")
                             .header("Upload-Offset", offset.toString())
+                            .header("Upload-Checksum", chunkChecksum)
                             .patch(body)
                         val conflict = send(req) { reply ->
-                            if (reply.code == 409) return@send true
+                            if (reply.code == 409 || reply.code == 460) return@send true
                             reply.expect(204)
                             if (reply.header("Upload-Offset")?.toLongOrNull() != offset + count) {
                                 throw TransferFailure("PC acknowledged an unexpected number of bytes")
                             }
                             false
                         }
-                        if (conflict) return@use
+                        if (conflict) {
+                            fullHasher = null
+                            return@use
+                        }
+                        fullHasher?.let { hasher ->
+                            hasher.update(buffer, 0, count)
+                            hashedBytes += count
+                        }
                         offset += count
                         onOffset(offset)
                     }
-                    return@withContext
+                    val digest = fullHasher
+                    return@withContext if (digest != null && hashedBytes == item.sizeBytes) {
+                        digest.digest().joinToString("") { "%02x".format(it) }
+                    } else null
                 }
             }
             throw PcOfflineException("Resume offset changed. Will retry automatically.")
@@ -229,15 +280,19 @@ internal class ConnectorClient(
     suspend fun verifyDigest(item: QueueItemEntity) {
         val id = safeId(requireNotNull(item.uploadId))
         val seal = safeId(requireNotNull(item.sealedVersion))
-        while (true) {
+        repeat(180) {
+            var retryAfterSec = 1L
             val digest = send(request("/uploads/$id/digest").header("If-Match", "\"$seal\"")) { reply ->
-                if (reply.code == 202) return@send null
+                if (reply.code == 202) {
+                    retryAfterSec = reply.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 5L) ?: 1L
+                    return@send null
+                }
                 reply.expect(200)
                 reply.decode<DigestResponse>()
             }
             if (digest == null) {
-                delay(1_000L)
-                continue
+                delay(retryAfterSec * 1_000L)
+                return@repeat
             }
             if (digest.uploadId != id || digest.sealedVersion != seal || digest.deviceId != pc.deviceId ||
                 digest.destinationId != pc.destinationId || digest.sha256 != item.sourceSha256 ||
@@ -245,6 +300,7 @@ internal class ConnectorClient(
             ) throw TransferFailure("The saved file does not match this phone. Check the source and retry.")
             return
         }
+        throw PcOfflineException("Timed out waiting for PC verification")
     }
 
     suspend fun commit(item: QueueItemEntity): Receipt {
@@ -255,21 +311,53 @@ internal class ConnectorClient(
             .header("Idempotency-Key", item.commitKey)
             .post(json.encodeToString(body).toRequestBody("application/json".toMediaType()))
         return send(req) { reply ->
+            if (reply.code in listOf(404, 410, 412)) throw CommitRejected()
             if (reply.code == 409) {
                 val candidate = reply.decode<Candidate>()
-                val existing = scoped(candidate.receipt)
-                if (candidate.error != "DUPLICATE_CANDIDATE" || existing.sha256 != item.sourceSha256 ||
-                    existing.byteLength != item.sizeBytes) throw TransferFailure("Conflicting backup")
+                if (candidate.error != "DUPLICATE_CANDIDATE") throw CommitRejected()
+                val existing = scoped(requireNotNull(candidate.receipt))
+                if (existing.sha256 != item.sourceSha256 || existing.byteLength != item.sizeBytes) {
+                    throw TransferFailure("Conflicting backup")
+                }
                 return@send existing
             }
             reply.expect(200, 201)
-            val receipt = reply.decode<Receipt>()
-            if (receipt.uploadId != id || receipt.operationId != item.commitKey ||
-                receipt.sealedVersion != item.sealedVersion || receipt.sha256 != item.sourceSha256 ||
-                receipt.byteLength != item.sizeBytes
-            ) throw TransferFailure("Receipt does not match the transfer")
-            scoped(receipt)
+            committedReceipt(item, reply.decode())
         }
+    }
+
+    suspend fun finishCommit(item: QueueItemEntity, recovering: Boolean): Receipt {
+        if (recovering) lookupCommit(item)?.let { return it }
+        return try {
+            commit(item)
+        } catch (_: CommitRejected) {
+            lookupCommit(item, rejected = true) ?: throw PcOfflineException()
+        }
+    }
+
+    private suspend fun lookupCommit(item: QueueItemEntity, rejected: Boolean = false): Receipt? {
+        val operation = safeId(item.commitKey)
+        val destination = safeId(pc.destinationId)
+        return send(request("/operations/$operation?destination_id=$destination")) { reply ->
+            when (reply.code) {
+                200 -> committedReceipt(item, reply.decode())
+                202 -> null
+                204, 404, 410 -> if (rejected) {
+                    throw CommitNeedsAttention("The PC refused to save this upload. Check the destination and retry.")
+                } else null
+                409 -> throw CommitNeedsAttention("Check the saved file and backup folder on the PC before retrying.")
+                422 -> throw CommitEnded()
+                else -> throw TransferFailure("Unexpected operation response from PC (HTTP ${reply.code}).")
+            }
+        }
+    }
+
+    private fun committedReceipt(item: QueueItemEntity, receipt: Receipt): Receipt {
+        if (receipt.uploadId != item.uploadId || receipt.operationId != item.commitKey ||
+            receipt.sealedVersion != item.sealedVersion || receipt.sha256 != item.sourceSha256 ||
+            receipt.byteLength != item.sizeBytes
+        ) throw TransferFailure("Receipt does not match the transfer")
+        return scoped(receipt)
     }
 
     private fun scoped(receipt: Receipt): Receipt {

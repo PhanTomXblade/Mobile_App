@@ -15,6 +15,8 @@ import okhttp3.Protocol
  * The QR fixes the certificate and route. OkHttp still validates the certificate SAN.
  */
 object PinnedTls {
+    private val baseClient = OkHttpClient()
+
     fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
@@ -43,7 +45,7 @@ object PinnedTls {
         require(pinHex.length == 64) { "pin must be 64 hex digits" }
         val trust = PinnedTrustManager(pinHex)
         val ctx = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), SecureRandom()) }
-        return OkHttpClient.Builder()
+        return baseClient.newBuilder()
             .sslSocketFactory(ctx.socketFactory, trust)
             .dns(object : okhttp3.Dns {
                 override fun lookup(hostname: String): List<InetAddress> {

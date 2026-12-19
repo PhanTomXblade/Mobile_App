@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.serialization.encodeToString
 
 enum class CancelResult { CANCELLED, CHECKING_FINAL_RESULT, NOT_FOUND_OR_TERMINAL }
+data class CancelAllResult(val cancelledCount: Int, val checkingFinalResultCount: Int)
 
 private class RowChanged : Exception()
 
@@ -144,23 +145,51 @@ class BackupRepository(private val db: AppDatabase) {
         try {
             if (item.phase != Phase.COMMITTING.name && item.phase != Phase.CHECKING_SAVED_FILE.name) {
                 item = update(item, item.copy(phase = Phase.UPLOADING.name, blockReason = null))
-                if (item.sourceSha256 == null) {
+                if (item.sourceSha256 == null && (item.uploadId != null || historyDao.hasMatchingSize(item.targetId, item.sizeBytes))) {
                     val hash = source.computeSha256(item)
                     item = update(item, item.copy(sourceSha256 = hash))
                 }
                 if (item.uploadId == null) {
                     source.checkVersion(item)
-                    val candidate = historyDao.matching(item.targetId, requireNotNull(item.sourceSha256), item.sizeBytes)
-                    if (candidate != null && verifyHistory(client, candidate)) {
-                        val receipt = WireJson.json.decodeFromString<Receipt>(requireNotNull(candidate.receiptJson))
-                        complete(item, client.pc, receipt, Phase.ALREADY_BACKED_UP)
-                        return true
+                    val existingHash = item.sourceSha256
+                    if (existingHash != null) {
+                        val candidate = historyDao.matching(item.targetId, existingHash, item.sizeBytes)
+                        if (candidate != null && verifyHistory(client, candidate)) {
+                            val receipt = WireJson.json.decodeFromString<Receipt>(requireNotNull(candidate.receiptJson))
+                            complete(item, client.pc, receipt, Phase.ALREADY_BACKED_UP)
+                            return true
+                        }
                     }
                     val id = client.create(item, source.uploadMetadata(item))
                     item = update(item, item.copy(uploadId = id))
                 }
-                client.upload(item, { offset -> source.open(item, offset) }) { offset ->
-                    item = update(item, item.copy(offsetHint = offset))
+                var lastPersistedOffset = item.offsetHint
+                var lastPersistedAt = System.currentTimeMillis()
+                var lastCheckedAt = lastPersistedAt
+                val streamedSha = client.upload(item, { offset -> source.open(item, offset) }) { offset ->
+                    val now = System.currentTimeMillis()
+                    if (offset == item.sizeBytes ||
+                        offset - lastPersistedOffset >= 8 * 1024 * 1024L ||
+                        now - lastPersistedAt >= 2_500L
+                    ) {
+                        item = update(item, item.copy(offsetHint = offset))
+                        lastPersistedOffset = offset
+                        lastPersistedAt = now
+                        lastCheckedAt = now
+                    } else if (now - lastCheckedAt >= 400L) {
+                        lastCheckedAt = now
+                        val latest = dao.get(item.id)
+                        if (latest != item) {
+                            if (latest?.phase == Phase.PAUSED.name) {
+                                dao.savePausedOffset(item.id, offset, now)
+                            }
+                            throw RowChanged()
+                        }
+                    }
+                }
+                if (item.sourceSha256 == null) {
+                    val hash = streamedSha ?: source.computeSha256(item)
+                    item = update(item, item.copy(sourceSha256 = hash))
                 }
                 val version = client.seal(item)
                 item = update(item, item.copy(phase = Phase.CHECKING_SAVED_FILE.name, sealedVersion = version))
@@ -172,7 +201,7 @@ class BackupRepository(private val db: AppDatabase) {
                 item = update(item, item.copy(phase = Phase.COMMITTING.name, blockReason = null))
             }
             // COMMITTING is persisted before the request. Replay that exact key after any ambiguous result.
-            val receipt = client.commit(item)
+            val receipt = client.finishCommit(item, recovering = initial.phase == Phase.COMMITTING.name)
             if (receipt.operationId != item.commitKey) {
                 if (!client.verify(receipt)) throw PcOfflineException("Retrying after an edited PC copy")
                 complete(item, client.pc, receipt, Phase.ALREADY_BACKED_UP)
@@ -198,8 +227,11 @@ class BackupRepository(private val db: AppDatabase) {
     }
 
     private suspend fun recordFailure(item: QueueItemEntity, e: Exception): Boolean {
-        val retry = e is PcOfflineException || item.phase == Phase.COMMITTING.name
+        val definitive = e is CommitEnded || e is CommitNeedsAttention
+        val retry = e is PcOfflineException || (item.phase == Phase.COMMITTING.name && !definitive)
         val next = when {
+            e is CommitEnded -> freshAttempt(item, requireNotNull(e.message))
+            e is CommitNeedsAttention -> item.copy(phase = Phase.FAILED.name, blockReason = e.message)
             item.phase == Phase.COMMITTING.name -> item.copy(blockReason = "Checking final result when the PC reconnects")
             e is PcOfflineException && item.phase == Phase.CHECKING_SAVED_FILE.name -> item.copy(blockReason = e.message)
             e is PcOfflineException -> item.copy(phase = Phase.WAITING_FOR_PC.name, blockReason = e.message)
@@ -236,5 +268,12 @@ class BackupRepository(private val db: AppDatabase) {
                 CancelResult.CANCELLED
             }
         }
+    }
+
+    suspend fun cancelAll(target: String): CancelAllResult = db.withTransaction {
+        val now = System.currentTimeMillis()
+        val cancelled = dao.cancelAllAllowed(target, now)
+        val finalizing = dao.countFinalizing(target)
+        CancelAllResult(cancelledCount = cancelled, checkingFinalResultCount = finalizing)
     }
 }

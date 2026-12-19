@@ -1,7 +1,9 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { PairingQr, PairingRequestResponse } from "../../contracts/src/wire.js";
 import { StorageError } from "./volume.js";
+
+export const PENDING_TTL_MS = 120_000;
 
 type Code = { nonce: string; expires: number; replace?: string; folderPath?: string };
 type Pending = {
@@ -24,6 +26,12 @@ function tokenHash(token: string) {
   return createHash("sha256").update(token).digest("hex");
 }
 
+function hashesEqual(a: string, b: string): boolean {
+  const left = Buffer.from(a, "hex");
+  const right = Buffer.from(b, "hex");
+  return left.length === 32 && left.length === right.length && timingSafeEqual(left, right);
+}
+
 // Only one locally generated invitation can be active. The phone cannot supply
 // an existing device ID or read its catalog without explicit approval at the PC.
 export class Pairing {
@@ -38,6 +46,7 @@ export class Pairing {
     private now = Date.now
   ) {
     this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;");
     this.db.exec("CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, folder_path TEXT)");
     const cols = this.db.prepare("PRAGMA table_info(devices)").all() as Array<{ name: string }>;
     if (!cols.some(col => col.name === "folder_path")) {
@@ -81,7 +90,7 @@ export class Pairing {
 
   request(nonce: string, name: string) {
     const code = this.code;
-    if (!code || code.nonce !== tokenHash(nonce) || this.now() >= code.expires) {
+    if (!code || !hashesEqual(code.nonce, tokenHash(nonce)) || this.now() >= code.expires) {
       throw new StorageError(410, "Pairing code expired");
     }
     this.code = undefined;
@@ -90,7 +99,7 @@ export class Pairing {
     const exchange = secret();
     const pending: Pending = {
       id: randomUUID(), name: name.replace(/[\p{Cc}\p{Cf}]/gu, "").trim() || "Android",
-      device: previous?.id ?? randomUUID(), secret: tokenHash(exchange), expires: this.now() + 120_000, folderPath,
+      device: previous?.id ?? randomUUID(), secret: tokenHash(exchange), expires: this.now() + PENDING_TTL_MS, folderPath,
     };
     this.pending = pending;
     this.approve(pending.name, previous?.name, folderPath).then(
@@ -107,7 +116,8 @@ export class Pairing {
     if (!pending || pending.id !== id || pending.expires <= this.now()) {
       throw new StorageError(410, "Request expired");
     }
-    if (pending.secret !== tokenHash(exchangeSecret) || pending.approved === false) {
+    if (!hashesEqual(pending.secret, tokenHash(exchangeSecret)) || pending.approved === false) {
+      this.pending = undefined;
       throw new StorageError(403, "Pairing denied");
     }
     if (pending.approved === undefined) return null;

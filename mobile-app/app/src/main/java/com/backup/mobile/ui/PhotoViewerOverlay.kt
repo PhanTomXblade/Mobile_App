@@ -81,6 +81,7 @@ fun PhotoViewerOverlay(
     onPauseItem: (Long) -> Unit,
     onResumeItem: (Long) -> Unit,
     onCancelItem: (Long) -> Unit,
+    onDeleteSingle: (GalleryItem) -> Unit = {},
 ) {
     val index = tiles.indexOfFirst { it.item.mediaId == currentMediaId }
     if (index < 0) return
@@ -135,13 +136,19 @@ fun PhotoViewerOverlay(
         val compactHeight = availableHeight < 500.dp
         val isLandscapeSplit = maxWidth >= 480.dp && (compactHeight || (maxWidth >= 840.dp && maxWidth > maxHeight))
 
+        val canDelete = !tile.item.isSample &&
+            tile.phase != Phase.CHECKING_SAVED_FILE &&
+            tile.phase != Phase.COMMITTING
+
         if (isLandscapeSplit) {
             val panelWidth = (maxWidth * 0.46f).coerceAtMost(380.dp)
             Column(Modifier.fillMaxSize()) {
                 ViewerTopBar(
                     tile = tile,
                     compact = true,
+                    canDelete = canDelete,
                     onDismiss = onDismiss,
+                    onDelete = { onDeleteSingle(tile.item) },
                 )
                 Row(
                     modifier = Modifier
@@ -191,7 +198,9 @@ fun PhotoViewerOverlay(
                 ViewerTopBar(
                     tile = tile,
                     compact = compactHeight,
+                    canDelete = canDelete,
                     onDismiss = onDismiss,
+                    onDelete = { onDeleteSingle(tile.item) },
                 )
                 ViewerMediaStage(
                     tile = tile,
@@ -232,7 +241,9 @@ fun PhotoViewerOverlay(
 private fun ViewerTopBar(
     tile: GalleryTileState,
     compact: Boolean,
+    canDelete: Boolean,
     onDismiss: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     Row(
         modifier = Modifier
@@ -270,6 +281,17 @@ private fun ViewerTopBar(
                 color = Color.White.copy(alpha = 0.72f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+            )
+        }
+        IconButton(
+            onClick = onDelete,
+            enabled = canDelete,
+            modifier = Modifier.size(48.dp),
+        ) {
+            Icon(
+                imageVector = GalleryIcons.Delete,
+                contentDescription = "Delete from phone",
+                tint = if (canDelete) Color.White else Color.White.copy(alpha = 0.35f),
             )
         }
     }

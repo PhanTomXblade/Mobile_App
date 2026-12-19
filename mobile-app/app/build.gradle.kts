@@ -31,6 +31,18 @@ android {
         buildTypes.getByName("release").signingConfig = releaseKey
     }
 
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            isDebuggable = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+        }
+    }
+
     buildFeatures { compose = true }
 
     compileOptions {
@@ -61,6 +73,8 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.code.scanner)
     implementation(libs.work.runtime)
+    implementation(libs.paging.runtime)
+    implementation(libs.paging.compose)
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.room.testing)
     androidTestImplementation(libs.junit)

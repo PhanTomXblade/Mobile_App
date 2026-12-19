@@ -1,9 +1,11 @@
 package com.backup.mobile.data
 
 import android.Manifest
+import android.app.RecoverableSecurityException
 import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.Context
+import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.database.ContentObserver
 import android.graphics.Bitmap
@@ -19,10 +21,16 @@ import android.util.Size
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.ContextCompat
+import androidx.paging.PagingSource
+import androidx.paging.PagingState
+import java.io.FileInputStream
+import java.io.FilterInputStream
 import java.io.InputStream
 import java.security.MessageDigest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
@@ -30,6 +38,12 @@ import kotlinx.coroutines.withContext
 
 private fun version(size: Long, modified: Long, generation: Long?): String =
     if (generation == null) "$size-$modified" else "$size-$modified-$generation"
+
+sealed interface DeleteOutcome {
+    data class Deleted(val count: Int) : DeleteOutcome
+    data class NeedsConsent(val intentSender: IntentSender, val uris: List<Uri>) : DeleteOutcome
+    data class Failed(val message: String) : DeleteOutcome
+}
 
 /** Current photo/video storage permission tier on Android 8–15+. */
 enum class GalleryAccessLevel {
@@ -60,6 +74,19 @@ data class GalleryItem(
     val isSample: Boolean get() = contentUri.startsWith("sample://")
 }
 
+internal data class GalleryPageKey(val captureMillis: Long, val mediaRowId: Long)
+
+private fun GalleryItem.pageKey() = GalleryPageKey(dateTakenMillis, mediaId.removePrefix("media:").toLong())
+
+internal typealias SavedMediaVersions = Map<String, Set<String>>
+
+data class GalleryStats(
+    val totalCount: Int = 0,
+    val videoCount: Int = 0,
+    val topAlbums: List<Pair<String, Int>> = emptyList(),
+    val backedUpCount: Int = 0,
+)
+
 /**
  * Reads device photos and videos from MediaStore, caches decoded thumbnails in memory,
  * and computes bounded-memory SHA-256 digests directly from content URIs.
@@ -67,8 +94,11 @@ data class GalleryItem(
 class MediaStoreGallerySource(private val context: Context) {
     private val resolver: ContentResolver = context.contentResolver
 
-    // Keep up to ~24 MiB of decoded thumbnails for smooth scrolling without OOM.
-    private val thumbnailCache = object : LruCache<String, ImageBitmap>(24 * 1024) {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val thumbnailDispatcher = Dispatchers.IO.limitedParallelism(3)
+
+    // Keep up to ~48 MiB of decoded thumbnails for smooth scrolling without OOM.
+    private val thumbnailCache = object : LruCache<String, ImageBitmap>(48 * 1024) {
         override fun sizeOf(key: String, value: ImageBitmap): Int {
             return (value.width * value.height * 4) / 1024
         }
@@ -110,10 +140,12 @@ class MediaStoreGallerySource(private val context: Context) {
             Manifest.permission.READ_MEDIA_IMAGES,
             Manifest.permission.READ_MEDIA_VIDEO,
             Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+            Manifest.permission.POST_NOTIFICATIONS,
         )
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
             Manifest.permission.READ_MEDIA_IMAGES,
             Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.POST_NOTIFICATIONS,
         )
         else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
@@ -133,24 +165,152 @@ class MediaStoreGallerySource(private val context: Context) {
         awaitClose { resolver.unregisterContentObserver(observer) }
     }
 
-    suspend fun loadGalleryItems(): List<GalleryItem> {
-        val items = mutableListOf<GalleryItem>()
-        forEachPage { items.addAll(it) }
-        return items.sortedByDescending { it.dateTakenMillis }
+    internal suspend fun loadGalleryStats(
+        savedVersions: SavedMediaVersions = emptyMap(),
+    ): GalleryStats = withContext(Dispatchers.IO) {
+        if (checkAccessLevel() == GalleryAccessLevel.NOT_GRANTED) return@withContext GalleryStats()
+        val collection = MediaStore.Files.getContentUri("external")
+        val projection = mutableListOf("media_type", "bucket_display_name")
+        if (savedVersions.isNotEmpty()) {
+            projection += listOf("_id", "_size", "date_modified", "date_added")
+            if (Build.VERSION.SDK_INT >= 30) projection += "generation_modified"
+        }
+        val visibility = when {
+            Build.VERSION.SDK_INT >= 30 -> " AND is_pending = 0 AND is_trashed = 0"
+            Build.VERSION.SDK_INT >= 29 -> " AND is_pending = 0"
+            else -> ""
+        }
+        val selection = "_size > 0 AND media_type IN (?, ?)$visibility"
+        val selectionArgs = arrayOf(
+            MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
+            MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString(),
+        )
+        var total = 0
+        var videos = 0
+        var backedUp = 0
+        val albums = HashMap<String, Int>()
+        try {
+            resolver.query(collection, projection.toTypedArray(), selection, selectionArgs, null)?.use { cursor ->
+                val typeCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
+                val bucketCol = cursor.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+                val idCol = cursor.getColumnIndex("_id")
+                val sizeCol = cursor.getColumnIndex("_size")
+                val modifiedCol = cursor.getColumnIndex("date_modified")
+                val addedCol = cursor.getColumnIndex("date_added")
+                val generationCol = cursor.getColumnIndex("generation_modified")
+                while (cursor.moveToNext()) {
+                    ensureActive()
+                    val versions = if (idCol >= 0) savedVersions["media:${cursor.getLong(idCol)}"] else null
+                    if (versions != null) {
+                        val modified = cursor.getLong(modifiedCol).takeIf { it > 0 } ?: cursor.getLong(addedCol)
+                        val generation = if (generationCol >= 0 && !cursor.isNull(generationCol)) {
+                            cursor.getLong(generationCol)
+                        } else null
+                        if (version(cursor.getLong(sizeCol), modified, generation) in versions) backedUp++
+                    }
+                    total++
+                    if (cursor.getInt(typeCol) == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO) videos++
+                    val bucket = if (bucketCol >= 0) {
+                        cursor.getString(bucketCol)?.takeIf { it.isNotBlank() } ?: "Device"
+                    } else "Device"
+                    albums[bucket] = (albums[bucket] ?: 0) + 1
+                }
+            }
+        } catch (_: SecurityException) {
+            return@withContext GalleryStats()
+        }
+        val topAlbums = albums.entries
+            .sortedByDescending { it.value }
+            .take(5)
+            .map { it.key to it.value }
+        GalleryStats(totalCount = total, videoCount = videos, topAlbums = topAlbums, backedUpCount = backedUp)
     }
 
     suspend fun forEachPage(consume: suspend (List<GalleryItem>) -> Unit) = withContext(Dispatchers.IO) {
         var before = Long.MAX_VALUE
         while (true) {
             ensureActive()
-            val page = loadPage(before, 400)
+            val page = queryPage(400, "_id", "_id < ?", listOf(before.toString()))
             if (page.isEmpty()) break
             consume(page)
             before = page.last().mediaId.removePrefix("media:").toLong()
         }
     }
 
-    private fun loadPage(before: Long, limit: Int): List<GalleryItem> {
+    internal suspend fun loadCaptureDay(start: Long, end: Long): List<GalleryItem> = withContext(Dispatchers.IO) {
+        val items = mutableListOf<GalleryItem>()
+        var before = GalleryPageKey(end, Long.MIN_VALUE)
+        while (true) {
+            ensureActive()
+            val page = loadCapturePage(before, 120, false, null, null)
+            if (page.isEmpty()) break
+            items += page.takeWhile { it.dateTakenMillis >= start }
+            val last = page.last()
+            if (last.dateTakenMillis < start) break
+            before = last.pageKey()
+        }
+        items
+    }
+
+    internal fun loadCapturePage(
+        before: GalleryPageKey?,
+        limit: Int,
+        videosOnly: Boolean,
+        bucketName: String?,
+        mediaRowIds: List<Long>?,
+    ): List<GalleryItem> {
+        // MediaStore only accepts column names for structured sorting. Query the two date
+        // columns independently so the fallback to date_added still works across page boundaries.
+        val taken = queryCaptureDateColumn(
+            before, limit, videosOnly, bucketName, mediaRowIds,
+            MediaStore.MediaColumns.DATE_TAKEN, "datetaken > 0", unitsInMillis = 1,
+        )
+        val added = queryCaptureDateColumn(
+            before, limit, videosOnly, bucketName, mediaRowIds,
+            MediaStore.MediaColumns.DATE_ADDED, "(datetaken IS NULL OR datetaken <= 0)", unitsInMillis = 1000,
+        )
+        return (taken + added).sortedWith(
+            compareByDescending<GalleryItem> { it.dateTakenMillis }.thenByDescending { it.pageKey().mediaRowId },
+        ).take(limit)
+    }
+
+    private fun queryCaptureDateColumn(
+        before: GalleryPageKey?,
+        limit: Int,
+        videosOnly: Boolean,
+        bucketName: String?,
+        mediaRowIds: List<Long>?,
+        dateColumn: String,
+        datePredicate: String,
+        unitsInMillis: Long,
+    ): List<GalleryItem> {
+        var selection = datePredicate
+        val args = mutableListOf<String>()
+        if (before != null) {
+            val date = Math.floorDiv(before.captureMillis, unitsInMillis)
+            if (before.captureMillis % unitsInMillis == 0L) {
+                selection += " AND ($dateColumn < ? OR ($dateColumn = ? AND _id < ?))"
+                args += listOf(date.toString(), date.toString(), before.mediaRowId.toString())
+            } else {
+                selection += " AND $dateColumn <= ?"
+                args += date.toString()
+            }
+        }
+        if (mediaRowIds != null) {
+            selection += " AND _id IN (${mediaRowIds.joinToString(",") { "?" }})"
+            args += mediaRowIds.map(Long::toString)
+        }
+        return queryPage(limit, "$dateColumn, _id", selection, args, videosOnly, bucketName)
+    }
+
+    private fun queryPage(
+        limit: Int,
+        sortColumns: String,
+        predicate: String,
+        predicateArgs: List<String>,
+        videosOnly: Boolean = false,
+        bucketName: String? = null,
+    ): List<GalleryItem> {
         if (checkAccessLevel() == GalleryAccessLevel.NOT_GRANTED) return emptyList()
 
         val collection = MediaStore.Files.getContentUri("external")
@@ -176,21 +336,49 @@ class MediaStoreGallerySource(private val context: Context) {
             Build.VERSION.SDK_INT >= 29 -> " AND is_pending = 0"
             else -> ""
         }
-        val args = Bundle().apply {
-            putString(ContentResolver.QUERY_ARG_SQL_SELECTION, "_id < ? AND _size > 0 AND media_type IN (?, ?)$visibility")
-            putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, arrayOf(
-                before.toString(),
-                MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString(),
-                MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString(),
-            ))
-            putStringArray(ContentResolver.QUERY_ARG_SORT_COLUMNS, arrayOf(MediaStore.Files.FileColumns._ID))
-            putInt(ContentResolver.QUERY_ARG_SORT_DIRECTION, ContentResolver.QUERY_SORT_DIRECTION_DESCENDING)
-            putInt(ContentResolver.QUERY_ARG_LIMIT, limit)
+        val selectionBuilder = StringBuilder("$predicate AND _size > 0")
+        val argsList = predicateArgs.toMutableList()
+        val columns = sortColumns.split(", ")
+        if (videosOnly) {
+            selectionBuilder.append(" AND media_type = ?")
+            argsList.add(MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString())
+        } else {
+            selectionBuilder.append(" AND media_type IN (?, ?)")
+            argsList.add(MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE.toString())
+            argsList.add(MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString())
+        }
+        if (bucketName != null) {
+            selectionBuilder.append(" AND ${MediaStore.MediaColumns.BUCKET_DISPLAY_NAME} = ?")
+            argsList.add(bucketName)
+        }
+        selectionBuilder.append(visibility)
+        val selection = selectionBuilder.toString()
+        val selectionArgs = argsList.toTypedArray()
+        val cursor = try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                val args = Bundle().apply {
+                    putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                    putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
+                    putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, columns.joinToString(", ") { "$it DESC" })
+                    putInt(ContentResolver.QUERY_ARG_LIMIT, limit)
+                }
+                resolver.query(collection, projection.toTypedArray(), args, null)
+            } else {
+                resolver.query(
+                    collection,
+                    projection.toTypedArray(),
+                    selection,
+                    selectionArgs,
+                    columns.joinToString(", ") { "$it DESC" },
+                )
+            }
+        } catch (_: SecurityException) {
+            return emptyList()
         }
 
         val results = mutableListOf<GalleryItem>()
         try {
-            resolver.query(collection, projection.toTypedArray(), args, null)?.use { cursor ->
+            cursor?.use { cursor ->
                 val idCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
                 val typeCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
                 val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
@@ -244,9 +432,13 @@ class MediaStoreGallerySource(private val context: Context) {
                         durationMillis = durationMs,
                         bucketName = bucket,
                         addedSeconds = dateAddedSec,
-                        volume = if (volumeCol >= 0) cursor.getString(volumeCol) else null,
-                        generationAdded = if (generationAddedCol >= 0) cursor.getLong(generationAddedCol) else null,
-                        generation = if (generationCol >= 0) cursor.getLong(generationCol) else null,
+                        volume = if (volumeCol >= 0 && !cursor.isNull(volumeCol)) cursor.getString(volumeCol) else null,
+                        generationAdded = if (generationAddedCol >= 0 && !cursor.isNull(generationAddedCol)) {
+                            cursor.getLong(generationAddedCol)
+                        } else null,
+                        generation = if (generationCol >= 0 && !cursor.isNull(generationCol)) {
+                            cursor.getLong(generationCol)
+                        } else null,
                     )
                 }
             }
@@ -261,7 +453,8 @@ class MediaStoreGallerySource(private val context: Context) {
 
     suspend fun loadThumbnail(item: GalleryItem, targetPx: Int = 280): ImageBitmap? {
         thumbnailCache.get(item.mediaId)?.let { return it }
-        return withContext(Dispatchers.IO) {
+        return withContext(thumbnailDispatcher) {
+            thumbnailCache.get(item.mediaId)?.let { return@withContext it }
             val uri = Uri.parse(item.contentUri)
             val bitmap = runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -330,14 +523,36 @@ class MediaStoreGallerySource(private val context: Context) {
             null, null, null)?.use { cursor ->
             if (!cursor.moveToFirst()) return@use null
             val modified = cursor.getLong(1).takeIf { it > 0 } ?: cursor.getLong(2)
-            version(cursor.getLong(0), modified, if (cursor.columnCount > 3) cursor.getLong(3) else null)
+            val gen = if (cursor.columnCount > 3 && !cursor.isNull(3)) cursor.getLong(3) else null
+            version(cursor.getLong(0), modified, gen)
         }
         if (current != item.sourceVersion) throw TransferFailure("Media changed or access was lost. Refresh the gallery.")
     }
 
     fun open(item: QueueItemEntity, offset: Long): InputStream {
         checkVersion(item)
-        val stream = resolver.openInputStream(Uri.parse(requireNotNull(item.contentUri)))
+        val uri = Uri.parse(requireNotNull(item.contentUri))
+        if (offset > 0L) {
+            val pfd = runCatching { resolver.openFileDescriptor(uri, "r") }.getOrNull()
+            if (pfd != null) {
+                try {
+                    val fis = FileInputStream(pfd.fileDescriptor)
+                    fis.channel.position(offset)
+                    return object : FilterInputStream(fis) {
+                        override fun close() {
+                            try {
+                                super.close()
+                            } finally {
+                                runCatching { pfd.close() }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    runCatching { pfd.close() }
+                }
+            }
+        }
+        val stream = resolver.openInputStream(uri)
             ?: throw TransferFailure("Cannot open the selected media")
         try {
             var remaining = offset
@@ -408,4 +623,84 @@ class MediaStoreGallerySource(private val context: Context) {
         }
         return sample
     }
+
+    fun prepareDelete(items: List<GalleryItem>): DeleteOutcome {
+        val uris = items.filter { !it.isSample }.map { Uri.parse(it.contentUri) }
+        if (uris.isEmpty()) return DeleteOutcome.Failed("No device items selected to delete.")
+        if (Build.VERSION.SDK_INT >= 30) {
+            return try {
+                val pending = MediaStore.createDeleteRequest(resolver, uris)
+                DeleteOutcome.NeedsConsent(pending.intentSender, uris)
+            } catch (e: SecurityException) {
+                DeleteOutcome.Failed(e.message ?: "Permission required to delete this item.")
+            }
+        }
+        return deleteLegacyUris(uris)
+    }
+
+    fun retryDeleteAfterConsent(uris: List<Uri>): DeleteOutcome = deleteLegacyUris(uris)
+
+    private fun deleteLegacyUris(uris: List<Uri>): DeleteOutcome {
+        var deleted = 0
+        for (idx in uris.indices) {
+            val uri = uris[idx]
+            try {
+                deleted += resolver.delete(uri, null, null)
+            } catch (e: SecurityException) {
+                if (Build.VERSION.SDK_INT >= 29 && e is RecoverableSecurityException) {
+                    return DeleteOutcome.NeedsConsent(
+                        e.userAction.actionIntent.intentSender,
+                        uris.subList(idx, uris.size),
+                    )
+                }
+                return DeleteOutcome.Failed("Permission denied while deleting media.")
+            }
+        }
+        return if (deleted > 0) DeleteOutcome.Deleted(deleted) else DeleteOutcome.Failed("Could not delete the selected media.")
+    }
+}
+
+internal class MediaStorePagingSource(
+    private val source: MediaStoreGallerySource,
+    private val videosOnly: Boolean = false,
+    private val bucketName: String? = null,
+    private val savedVersions: SavedMediaVersions = emptyMap(),
+    private val backedUp: Boolean? = null,
+) : PagingSource<GalleryPageKey, GalleryItem>() {
+    // Keep sparse Backed up queries indexed when the candidates fit safely within SQLite's bind limit.
+    private val mediaRowIds = if (backedUp == true && savedVersions.size <= 500) {
+        savedVersions.keys.mapNotNull { it.removePrefix("media:").toLongOrNull() }
+    } else null
+
+    override fun getRefreshKey(state: PagingState<GalleryPageKey, GalleryItem>): GalleryPageKey? = null
+
+    override suspend fun load(params: LoadParams<GalleryPageKey>): LoadResult<GalleryPageKey, GalleryItem> =
+        withContext(Dispatchers.IO) {
+            try {
+                val size = params.loadSize
+                var before = params.key
+                val items = ArrayList<GalleryItem>(size)
+                while (items.size < size && mediaRowIds?.isEmpty() != true) {
+                    ensureActive()
+                    val page = source.loadCapturePage(before, size, videosOnly, bucketName, mediaRowIds)
+                    if (page.isEmpty()) break
+                    for (item in page) {
+                        val isSaved = savedVersions[item.mediaId]?.contains(item.sourceVersion) == true
+                        if (backedUp == null || backedUp == isSaved) items += item
+                        if (items.size == size) break
+                    }
+                    if (page.size < size) break
+                    before = page.last().pageKey()
+                }
+                LoadResult.Page(
+                    data = items,
+                    prevKey = null,
+                    nextKey = items.lastOrNull()?.takeIf { items.size == size }?.pageKey(),
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                LoadResult.Error(e)
+            }
+        }
 }

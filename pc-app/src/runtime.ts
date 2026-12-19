@@ -8,7 +8,7 @@ import path from "node:path";
 import Bonjour from "bonjour-service";
 import QRCode from "qrcode";
 import { identity } from "./identity.js";
-import { Pairing, type Device } from "./pairing.js";
+import { Pairing, PENDING_TTL_MS, type Device } from "./pairing.js";
 import { connector } from "./server.js";
 import { Storage, StorageError } from "./storage.js";
 
@@ -159,6 +159,7 @@ export class ConnectorRuntime {
 
   private hosts = listLanHosts();
   private networkTimer?: NodeJS.Timeout;
+  private refreshingHosts = false;
   private selectedAddress() {
     return this.hosts.find(h => h.address === this.config.preferredHost)?.address ?? this.hosts[0].address;
   }
@@ -337,6 +338,32 @@ export class ConnectorRuntime {
     this.extraStorages.clear();
   }
 
+  private async stopMdns() {
+    if (!this.mdns) return;
+    const mdns = this.mdns;
+    this.mdns = undefined;
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, 3000);
+      timer.unref();
+      try {
+        mdns.destroy(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      } catch {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+  }
+
+  private async restartMdns() {
+    await this.stopMdns();
+    if (this.port && this.certFingerprint && this.storage) {
+      this.startMdns(this.port, this.certFingerprint, this.storage.destinationId);
+    }
+  }
+
   private async stopService() {
     if (this.cleanupTimer) {
       clearInterval(this.cleanupTimer);
@@ -349,26 +376,22 @@ export class ConnectorRuntime {
     this.speedSamples = [];
     this.clearInvite();
     this.clearApproval(false);
-    if (this.mdns) {
-      const mdns = this.mdns;
-      this.mdns = undefined;
-      await new Promise<void>(resolve => {
-        try {
-          mdns.destroy(() => resolve());
-        } catch {
-          resolve();
-        }
-      });
-    }
+    await this.stopMdns();
     if (this.server) {
       const srv = this.server;
       this.server = undefined;
       this.port = null;
       await new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, 3000);
+        timer.unref();
         try {
-          srv.close(() => resolve());
+          srv.close(() => {
+            clearTimeout(timer);
+            resolve();
+          });
           srv.closeAllConnections?.();
         } catch {
+          clearTimeout(timer);
           resolve();
         }
       });
@@ -381,12 +404,13 @@ export class ConnectorRuntime {
   }
 
   private listen(srv: Server, preferredPort: number): Promise<number> {
+    const bindHost = this.enableMdns ? "0.0.0.0" : this.selectedAddress();
     return new Promise((resolve, reject) => {
       const onError = (err: NodeJS.ErrnoException) => {
         if (err.code === "EADDRINUSE" && preferredPort !== 0) {
           srv.removeListener("error", onError);
           srv.once("error", reject);
-          srv.listen(0, this.selectedAddress(), () => {
+          srv.listen(0, bindHost, () => {
             const addr = srv.address();
             resolve(typeof addr === "object" && addr ? addr.port : 0);
           });
@@ -395,7 +419,7 @@ export class ConnectorRuntime {
         reject(err);
       };
       srv.once("error", onError);
-      srv.listen(preferredPort, this.selectedAddress(), () => {
+      srv.listen(preferredPort, bindHost, () => {
         srv.removeListener("error", onError);
         const addr = srv.address();
         resolve(typeof addr === "object" && addr ? addr.port : 0);
@@ -497,12 +521,22 @@ export class ConnectorRuntime {
     if (this.enableMdns) {
       this.hosts = await lanHosts();
       this.networkTimer = setInterval(async () => {
-        const hosts = await lanHosts();
-        if (!this.networkTimer) return;
-        const previous = this.selectedAddress();
-        this.hosts = hosts;
-        if (this.selectedAddress() !== previous && this.config.destinationPath) {
-          await this.setDestination(this.config.destinationPath);
+        if (this.refreshingHosts) return;
+        this.refreshingHosts = true;
+        try {
+          const hosts = await lanHosts();
+          if (!this.networkTimer) return;
+          const previous = this.selectedAddress();
+          this.hosts = hosts;
+          const nextAddress = this.selectedAddress();
+          if (nextAddress !== previous && this.config.destinationPath) {
+            if (this.invite) this.clearInvite();
+            await this.restartMdns();
+            this.log(`Network interface changed (${previous} -> ${nextAddress})`);
+            this.emit();
+          }
+        } finally {
+          this.refreshingHosts = false;
         }
       }, 30000);
       this.networkTimer.unref();
@@ -521,7 +555,7 @@ export class ConnectorRuntime {
             this.clearApproval(false);
             this.log("Pairing request timed out");
             this.emit();
-          }, INVITE_TTL_MS);
+          }, PENDING_TTL_MS);
           timer.unref();
           this.pendingResolver = { info, resolve, timer };
           this.log("Pairing approval requested");
@@ -605,10 +639,13 @@ export class ConnectorRuntime {
       throw new StorageError(400, "Selected host is not an active local address");
     }
     this.config.preferredHost = address;
-    if (this.config.destinationPath) return this.setDestination(this.config.destinationPath);
     this.saveConfig();
     if (this.invite) {
       this.clearInvite();
+    }
+    if (this.config.destinationPath && this.server) {
+      await this.restartMdns();
+      this.log(`Switched advertised host to ${address}`);
     }
     const state = this.getState();
     this.emit();

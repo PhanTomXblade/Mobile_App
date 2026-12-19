@@ -39,6 +39,7 @@ class RoomMigrationTest {
         }
         helper.runMigrationsAndValidate(name, 3, true).close()
         helper.runMigrationsAndValidate(name, 4, true).close()
+        helper.runMigrationsAndValidate(name, 5, true).close()
         val db = Room.databaseBuilder(instrumentation.targetContext, AppDatabase::class.java, name).build()
         try {
             val row = db.queueDao().observeAll().first().single()

@@ -9,7 +9,11 @@ import com.backup.mobile.pairing.PinnedTls
 /** One row per (target, media item, source version). Room is authoritative for phone state. */
 @Entity(
     tableName = "queue_items",
-    indices = [Index(value = ["target_id", "media_id", "source_version"], unique = true)],
+    indices = [
+        Index(value = ["target_id", "media_id", "source_version"], unique = true),
+        Index(value = ["target_id", "phase"]),
+        Index(value = ["target_id", "receipt_id"]),
+    ],
 )
 data class QueueItemEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,

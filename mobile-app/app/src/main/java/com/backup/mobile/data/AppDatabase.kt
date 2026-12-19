@@ -78,11 +78,32 @@ interface QueueDao {
     )
     suspend fun retryAllFailed(target: String, now: Long): Int
 
+    @Query(
+        "UPDATE queue_items SET offset_hint = :offset, updated_at = :now " +
+            "WHERE id = :id AND phase = 'PAUSED' AND offset_hint < :offset",
+    )
+    suspend fun savePausedOffset(id: Long, offset: Long, now: Long): Int
+
+    @Query(
+        "UPDATE queue_items SET phase = 'CANCELLED', updated_at = :now " +
+            "WHERE target_id = :target AND phase IN ('QUEUED', 'UPLOADING', 'PAUSED', 'WAITING_FOR_PC', 'FAILED')",
+    )
+    suspend fun cancelAllAllowed(target: String, now: Long): Int
+
+    @Query(
+        "SELECT COUNT(*) FROM queue_items " +
+            "WHERE target_id = :target AND phase IN ('CHECKING_SAVED_FILE', 'COMMITTING')",
+    )
+    suspend fun countFinalizing(target: String): Int
+
     @Query("""
         UPDATE queue_items SET phase = 'PAUSED', block_reason = 'Automatic backup settings changed'
         WHERE target_id = :target AND automatic = 1 AND phase IN ('QUEUED','UPLOADING','WAITING_FOR_PC')
     """)
     suspend fun pauseAutomatic(target: String)
+
+    @Query("DELETE FROM queue_items WHERE target_id = :target")
+    suspend fun deleteForTarget(target: String)
 }
 
 @Dao
@@ -98,6 +119,12 @@ interface HistoryDao {
 
     @Query("UPDATE history SET outcome = 'RETIRED', sha256 = NULL WHERE target_id = :target AND receipt_id = :id")
     suspend fun retire(target: String, id: String)
+
+    @Query("SELECT EXISTS(SELECT 1 FROM history WHERE target_id = :target AND size_bytes = :size)")
+    suspend fun hasMatchingSize(target: String, size: Long): Boolean
+
+    @Query("DELETE FROM history WHERE target_id = :target")
+    suspend fun deleteForTarget(target: String)
 }
 
 @Dao
@@ -129,8 +156,12 @@ interface PairedPcDao {
 
 @Database(
     entities = [QueueItemEntity::class, HistoryEntity::class, PairedPcEntity::class],
-    version = 4,
-    autoMigrations = [AutoMigration(from = 2, to = 3), AutoMigration(from = 3, to = 4)],
+    version = 5,
+    autoMigrations = [
+        AutoMigration(from = 2, to = 3),
+        AutoMigration(from = 3, to = 4),
+        AutoMigration(from = 4, to = 5),
+    ],
     exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {
